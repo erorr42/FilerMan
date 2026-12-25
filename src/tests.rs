@@ -659,7 +659,7 @@ fn picture() {
     };
     let drives = [drive("C", 212, 476), drive("P", 640, 931)];
     let (dark, light) = (egui::Theme::Dark, egui::Theme::Light);
-    for (theme, name, open) in [(dark, "dark", false), (light, "light", false), (dark, "preview", true)] {
+    for (theme, name, open) in [(dark, "dark", false), (light, "light", false), (dark, "preview", true), (dark, "search", false)] {
         let mut h = Harness::fresh(&left, &right);
         crate::use_windows_font(&h.ctx);
         h.ctx.set_theme(theme);
@@ -667,7 +667,16 @@ fn picture() {
         canvas.resize(SIZE.x as usize, SIZE.y as usize);
         let mut events = vec![];
         for i in 0..100 {
-            if i == 50 {
+            if name == "search" {
+                match i {
+                    50 => {
+                        let (key, modifiers) = (Key::F, Modifiers::CTRL | Modifiers::SHIFT);
+                        events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+                    }
+                    55 => events.push(Event::Text("горы".into())),
+                    _ => {}
+                }
+            } else if i == 50 {
                 let pos = h.position("Закат.jpg");
                 events.push(Event::PointerMoved(pos));
                 for pressed in [true, false] {
@@ -739,4 +748,100 @@ fn frame_speed() {
     h.app.active = 1;
     let time = draw(&mut h, vec![Event::Text("microsoft".into())]);
     println!("поиск вместе с кадром: {time:?}, нашлось {}", h.names(1).len());
+}
+
+/// Найденное на всём диске: диском в тесте служит временная папка.
+fn whole_disk(name: &str) -> (Folder, PathBuf, Harness) {
+    let (folder, left, right) = sample(name);
+    folder.file("слева/Альбом/Лето/кот на море.jpg", 70);
+    folder.file("справа/Котёл.txt", 7);
+    let mut h = Harness::new(&left, &right);
+    h.app.disk = Some(folder.0.clone());
+    (folder, left, h)
+}
+
+#[test]
+fn searches_the_whole_disk() {
+    let (_folder, left, mut h) = whole_disk("whole");
+    h.key(Key::F, Modifiers::CTRL | Modifiers::SHIFT);
+    assert!(h.shows("Наберите имя файла или его часть"), "{:?}", h.texts);
+    h.write("кот");
+    assert_eq!(h.names(0), ["кот на море.jpg", "кот.jpg", "Котёл.txt"]);
+    assert!(h.shows("Поиск: кот") && h.shows("Найдено: 3. Без скрытых файлов"), "{:?}", h.texts);
+    assert_eq!(h.path(0), left, "папка вкладки остаётся прежней");
+    // Уточнение и возврат к прежнему тексту.
+    h.write(" на");
+    assert_eq!(h.names(0), ["кот на море.jpg"]);
+    h.write(" суше");
+    assert!(h.names(0).is_empty());
+
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!((h.names(0).len(), h.path(0)), (5, left.as_path()));
+
+    // Найденная папка открывается, а «Назад» возвращает к найденному.
+    h.key(Key::F, Modifiers::CTRL | Modifiers::SHIFT);
+    h.write("лето");
+    h.double_click("Лето");
+    assert_eq!((h.path(0), h.names(0)), (left.join("Альбом/Лето").as_path(), vec!["кот на море.jpg"]));
+    h.key(Key::ArrowLeft, Modifiers::ALT);
+    assert_eq!((h.names(0), h.selected(0)), (vec!["Лето"], Some("Лето")));
+    h.key(Key::ArrowLeft, Modifiers::ALT);
+    assert_eq!((h.names(0).len(), h.path(0)), (5, left.as_path()));
+    h.key(Key::ArrowRight, Modifiers::ALT);
+    assert_eq!(h.names(0), ["Лето"]);
+}
+
+#[test]
+fn offers_the_whole_disk_when_folder_has_nothing() {
+    let (_folder, left, mut h) = whole_disk("offer");
+    h.write("котёл");
+    assert!(h.shows("Ничего не найдено"));
+    let offer = h.texts.iter().find(|(t, _)| t.starts_with("Искать на всём диске")).unwrap().1;
+    h.click_at(offer, PointerButton::Primary, 1);
+    assert_eq!(h.names(0), ["Котёл.txt"]);
+    // Набор продолжается без лишнего щелчка.
+    h.write(".txt");
+    assert_eq!(h.names(0), ["Котёл.txt"]);
+    // Тот же текст снова ищется в папке, потом опять на диске.
+    h.click("Папка");
+    assert!(h.names(0).is_empty() && h.path(0) == left);
+    let disk = h.texts.iter().find(|(t, _)| t == "Весь диск" || t.starts_with("Диск ") && t.len() < 12);
+    let at = disk.unwrap_or_else(|| panic!("{:?}", h.texts)).1;
+    assert!(at.y < 48.0, "кнопка в строке поиска, а не диск слева");
+    h.click_at(at, PointerButton::Primary, 1);
+    assert_eq!(h.names(0), ["Котёл.txt"]);
+}
+
+#[test]
+fn works_with_found_files() {
+    let (folder, left, mut h) = whole_disk("found");
+    h.key(Key::F, Modifiers::CTRL | Modifiers::SHIFT);
+    h.write("кот");
+    let sea = left.join("Альбом/Лето").join("кот на море.jpg");
+    h.double_click("кот на море.jpg");
+    assert_eq!(h.app.opened, [sea.clone()]);
+
+    // Переименование: в поле только имя, файл остаётся в своей папке.
+    h.key(Key::F2, Modifiers::NONE);
+    h.event(Event::Text("котик".into()));
+    h.key(Key::Enter, Modifiers::NONE);
+    let renamed = sea.with_file_name("котик.jpg");
+    assert!(renamed.is_file() && !sea.exists(), "{:?}", h.texts);
+    assert_eq!((h.names(0), h.selected(0)), (vec!["кот.jpg", "Котёл.txt", "котик.jpg"], Some("котик.jpg")));
+    h.key(Key::Z, Modifiers::CTRL);
+    assert!(sea.is_file() && !renamed.exists());
+    assert!(h.names(0).contains(&"кот на море.jpg"), "{:?}", h.names(0));
+
+    // В результаты поиска вставлять нельзя, а копировать из них можно.
+    h.click("кот на море.jpg");
+    h.event(Event::Copy);
+    assert_eq!(h.app.clipboard, Some((vec![sea], false)));
+    h.event(Event::Paste(String::new()));
+    assert!(h.shows("Здесь результаты поиска. Чтобы вставить, откройте папку"), "{:?}", h.texts);
+    h.click("Копировать вправо");
+    assert!(folder.0.join("справа/кот на море.jpg").is_file());
+
+    h.click_at(h.position("Котёл.txt"), PointerButton::Secondary, 1);
+    h.click("Открыть папку с этим файлом");
+    assert_eq!((h.path(0), h.selected(0)), (folder.0.join("справа").as_path(), Some("Котёл.txt")));
 }

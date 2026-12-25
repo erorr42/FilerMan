@@ -285,7 +285,7 @@ fn is_remote(folder: &Path) -> bool {
 }
 
 /// Обычный жёсткий диск от нескольких потоков только замедлится.
-fn threads(folder: &Path) -> usize {
+pub fn threads(folder: &Path) -> usize {
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
     if seeks(folder) { 1 } else { (cores / 2).clamp(1, 4) }
 }

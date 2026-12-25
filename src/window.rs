@@ -12,14 +12,13 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, HDC, ReleaseDC, SetDIBitsToDevice,
 };
-use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAR, APPBARDATA, DefSubclassProc,
     SHAppBarMessage, SetWindowSubclass,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetClientRect, GetSystemMetrics, GetWindowRect,
-    HTCLIENT, HTTOP, IsZoomed, NCCALCSIZE_PARAMS, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSMICON,
+    HTCLIENT, HTMAXBUTTON, HTTOP, IsZoomed, NCCALCSIZE_PARAMS, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSMICON,
     SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SYSTEM_METRICS_INDEX, SetWindowLongPtrW, SetWindowPos, WM_ERASEBKGND, WM_NCCALCSIZE,
     WM_NCHITTEST, WNDPROC,
@@ -36,6 +35,7 @@ use crate::beat::Beat;
 use crate::ops::Busy;
 use crate::raster::{Area, Canvas};
 use crate::shell;
+use crate::version;
 use crate::wheel::Wheel;
 
 pub struct Settings {
@@ -403,11 +403,16 @@ unsafe extern "system" fn without_title(
             inner.top = top;
             if IsZoomed(hwnd) != 0 {
                 // Развёрнутое окно выступает за экран на толщину рамки.
-                let dpi = GetDpiForWindow(hwnd);
-                inner.top += GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
-                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                let dpi = version::dpi(hwnd);
+                inner.top += version::metric(SM_CYSIZEFRAME, dpi)
+                    + version::metric(SM_CXPADDEDBORDER, dpi);
                 leave_room_for_taskbar(inner);
             }
+            return result;
+        }
+        if version::is_11()
+            && let Some(result) = version::maximize_button(hwnd, msg, w, l)
+        {
             return result;
         }
         let result = DefSubclassProc(hwnd, msg, w, l);
@@ -416,9 +421,12 @@ unsafe extern "system" fn without_title(
             let mut outer = RECT::default();
             GetWindowRect(hwnd, &mut outer);
             let y = i32::from((l >> 16) as i16);
-            if y < outer.top + (GetDpiForWindow(hwnd) * 5 / 96) as i32 {
+            if y < outer.top + (version::dpi(hwnd) * 5 / 96) as i32 {
                 return HTTOP as LRESULT;
             }
+        }
+        if msg == WM_NCHITTEST && result == HTCLIENT as LRESULT && version::is_11() && version::over_button(hwnd, l) {
+            return HTMAXBUTTON as LRESULT;
         }
         result
     }

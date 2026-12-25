@@ -11,11 +11,13 @@ mod places;
 mod prefs;
 mod preview;
 mod raster;
+mod search;
 mod shell;
 mod shortcut;
 mod sizes;
 #[cfg(test)]
 mod tests;
+mod version;
 mod wheel;
 mod window;
 

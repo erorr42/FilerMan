@@ -17,6 +17,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_SYSTEM,
 };
 
+use crate::search::{self, Index};
+
 /// Сколько окно ждёт папку, прежде чем показать пустой список: обычная папка успевает
 /// прочитаться, и переход выглядит мгновенным.
 const FIRST_WAIT: Duration = Duration::from_millis(25);
@@ -38,6 +40,8 @@ pub struct Entry {
     pub text: Box<str>,
     /// Имя маленькими буквами, для поиска.
     lower: Box<str>,
+    /// У найденного на диске — папка, в которой оно лежит; `name` тогда путь от корня.
+    pub place: Box<str>,
     /// Ключ порядка: сравнение ключей даёт тот же порядок, что и в Windows.
     key: Box<[u8]>,
     pub is_dir: bool,
@@ -63,6 +67,7 @@ impl Entry {
             lower: text.to_lowercase().into(),
             key: sort_key(&text),
             text: text.into(),
+            place: "".into(),
             name,
             is_dir: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
             hidden: attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0,
@@ -72,6 +77,14 @@ impl Entry {
             known: Known::No,
             modified,
         }
+    }
+
+    /// Найденное поиском: `place` — путь от корня диска.
+    pub fn found(root: &Path, place: OsString, attributes: u32, size: u64, modified: u64) -> Self {
+        let path = root.join(&place);
+        let entry = Self::new(path.file_name().unwrap_or_default().to_owned(), attributes, size, modified);
+        let folder = path.parent().unwrap_or(root).display().to_string();
+        Self { name: place, place: folder.into(), ..entry }
     }
 
     /// Расширение маленькими буквами, без точки.
@@ -97,10 +110,12 @@ pub struct View {
     pub hidden: bool,
 }
 
-enum Update {
+pub enum Update {
     /// Время изменения папки до чтения.
     Stamp(Option<u64>),
     Entries(Vec<Entry>),
+    /// Нашлось больше, чем показывается.
+    Capped,
     Done,
     Failed(String),
 }
@@ -125,6 +140,7 @@ pub struct Listing {
     /// Номера видимых записей в нужном порядке.
     pub shown: Vec<u32>,
     pub error: Option<String>,
+    pub capped: bool,
     /// Время изменения самой папки перед чтением: по нему видно, что пора обновиться.
     pub stamp: Option<u64>,
     reading: Option<Reading>,
@@ -140,18 +156,47 @@ impl Listing {
             self.entries.clear();
             self.shown.clear();
         }
-        self.refreshing = keep;
-        self.error = None;
-        let (out, updates) = channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let (ctx, path, stopped) = (ctx.clone(), path.to_owned(), Arc::clone(&stop));
-        self.stamp = None;
-        std::thread::spawn(move || {
+        let (ctx, path) = (ctx.clone(), path.to_owned());
+        self.begin(keep, move |out, stop| {
             let _ = out.send(Update::Stamp(stamp(&path)));
-            read(&ctx, &path, &out, &stopped);
+            read(&ctx, &path, out, stop);
             ctx.request_repaint();
         });
+    }
+
+    /// Ищет на всём диске. `keep` — прошлое найденное остаётся, пока не готово новое.
+    pub fn search(&mut self, ctx: &egui::Context, index: Arc<Index>, text: &str, hidden: bool, keep: bool) {
+        if !keep {
+            self.entries.clear();
+            self.shown.clear();
+        }
+        let (ctx, text) = (ctx.clone(), text.to_owned());
+        self.begin(keep, move |out, stop| {
+            let send = |update| {
+                let sent = out.send(update).is_ok();
+                ctx.request_repaint();
+                sent
+            };
+            search::run(&ctx, &index, &text, hidden, stop, &send);
+            ctx.request_repaint();
+        });
+    }
+
+    fn begin(&mut self, keep: bool, work: impl FnOnce(&Sender<Update>, &AtomicBool) + Send + 'static) {
+        self.refreshing = keep;
+        self.error = None;
+        self.capped = false;
+        self.stamp = None;
+        let (out, updates) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        std::thread::spawn(move || work(&out, &stopped));
         self.reading = Some(Reading { updates, stop, fresh: Vec::new() });
+    }
+
+    /// Пустой список: прежнее чтение останавливается.
+    pub fn clear(&mut self) {
+        *self = Self { version: self.version + 1, ..Self::default() };
     }
 
     pub fn is_reading(&self) -> bool {
@@ -172,6 +217,7 @@ impl Listing {
                     changed = true;
                 }
                 Ok(Update::Stamp(stamp)) => self.stamp = stamp,
+                Ok(Update::Capped) => self.capped = true,
                 Ok(Update::Done) => finished = true,
                 Ok(Update::Failed(error)) => {
                     self.entries.clear();
@@ -204,6 +250,7 @@ impl Listing {
         }));
         self.shown.sort_unstable_by(|&a, &b| {
             let (a, b) = (&entries[a as usize], &entries[b as usize]);
+            // У найденного на диске имена повторяются, тогда решает папка.
             let by_name = || a.key.cmp(&b.key).then_with(|| a.name.cmp(&b.name));
             let order = match view.sort {
                 SortBy::Name => by_name(),

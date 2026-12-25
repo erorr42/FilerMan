@@ -6,11 +6,14 @@ use std::path::{Path, PathBuf};
 
 use crate::folder::{Entry, Listing, SortBy, View};
 use crate::prefs::PanePrefs;
+use crate::search::Renew;
 
 /// Что вспомнить, вернувшись в папку.
 struct Visit {
     path: PathBuf,
     selected: Option<OsString>,
+    /// Был открыт поиск: где и что искали.
+    search: Option<(PathBuf, String)>,
 }
 
 pub struct Tab {
@@ -18,6 +21,12 @@ pub struct Tab {
     pub path: PathBuf,
     pub listing: Listing,
     pub filter: String,
+    /// Поиск идёт на всём диске: здесь его корень. `path` остаётся папкой, из которой искали.
+    pub disk: Option<PathBuf>,
+    /// Пора начать поиск заново.
+    pub seek: Option<Renew>,
+    /// По каким именам искали в прошлый раз.
+    pub index: u64,
     /// Номер выделенной строки среди видимых.
     pub cursor: Option<usize>,
     /// Выделенные имена, если выделено не только то, что под курсором.
@@ -46,6 +55,9 @@ impl Tab {
             path,
             listing: Listing::default(),
             filter: String::new(),
+            disk: None,
+            seek: None,
+            index: 0,
             cursor: None,
             marks: HashSet::new(),
             anchor: None,
@@ -61,7 +73,41 @@ impl Tab {
     }
 
     pub fn title(&self) -> String {
-        name_of(&self.path)
+        match (&self.disk, self.filter.trim()) {
+            (Some(_), "") => "Поиск".into(),
+            (Some(_), filter) => format!("Поиск: {filter}"),
+            _ => name_of(&self.path),
+        }
+    }
+
+    /// Полный путь строки списка.
+    pub fn path_of(&self, entry: &Entry) -> PathBuf {
+        self.base().join(&entry.name)
+    }
+
+    /// Откуда отсчитываются имена в списке.
+    pub fn base(&self) -> &Path {
+        self.disk.as_ref().unwrap_or(&self.path)
+    }
+
+    /// Меняет папку на поиск по диску или обратно. Старый список больше не годится.
+    fn switch(&mut self, disk: Option<PathBuf>) {
+        self.asleep = disk.is_none();
+        self.seek = disk.is_some().then_some(Renew::IfOld);
+        self.disk = disk;
+        self.listing.clear();
+        self.unselect();
+        self.want = None;
+        self.want_marks.clear();
+        self.to_top = true;
+    }
+
+    fn visit(&self) -> Visit {
+        Visit {
+            path: self.path.clone(),
+            selected: self.selected_name(),
+            search: self.disk.clone().map(|disk| (disk, self.filter.clone())),
+        }
     }
 
     pub fn selected(&self) -> Option<&Entry> {
@@ -265,6 +311,11 @@ impl Pane {
         let view = self.view;
         let tab = self.tab_mut();
         tab.asleep = false;
+        if tab.disk.is_some() {
+            // Имена диска хранит окно, оно и начнёт поиск.
+            tab.seek = tab.seek.or(Some(Renew::No));
+            return;
+        }
         let path = tab.path.clone();
         tab.listing.start(ctx, &path, keep);
         if !keep {
@@ -281,6 +332,11 @@ impl Pane {
         if self.tab().asleep {
             self.load(ctx, false);
         }
+        self.receive(false);
+    }
+
+    /// Забирает готовое. `wait` — немного подождать, чтобы список не мигнул.
+    pub fn receive(&mut self, wait: bool) {
         let view = self.view;
         let tab = self.tab_mut();
         if !tab.listing.is_reading() {
@@ -288,7 +344,7 @@ impl Pane {
         }
         // Имя берём до замены списка: потом под тем же номером окажется другой файл.
         let selected = tab.selected_name();
-        if tab.listing.receive(false) {
+        if tab.listing.receive(wait) {
             tab.arrange_keeping(view, selected);
         }
     }
@@ -306,10 +362,14 @@ impl Pane {
 
     pub fn go(&mut self, ctx: &egui::Context, path: PathBuf, select: Option<OsString>) {
         let tab = self.tab_mut();
-        if path != tab.path {
-            let selected = tab.selected_name();
-            tab.back.push(Visit { path: std::mem::replace(&mut tab.path, path), selected });
+        if path != tab.path || tab.disk.is_some() {
+            let left = tab.visit();
+            tab.back.push(left);
+            tab.path = path;
             tab.forward.clear();
+        }
+        if tab.disk.is_some() {
+            tab.switch(None);
         }
         tab.want = select;
         tab.filter.clear();
@@ -317,6 +377,10 @@ impl Pane {
     }
 
     pub fn go_up(&mut self, ctx: &egui::Context) {
+        if self.tab().disk.is_some() {
+            // Над найденным — папка, из которой искали.
+            return self.clear_filter();
+        }
         let path = &self.tab().path;
         if let Some(parent) = path.parent().map(Path::to_owned) {
             let from = path.file_name().map(OsString::from);
@@ -328,11 +392,15 @@ impl Pane {
         let tab = self.tab_mut();
         let from = if back { &mut tab.back } else { &mut tab.forward };
         let Some(visit) = from.pop() else { return };
-        let selected = tab.selected_name();
-        let left = Visit { path: std::mem::replace(&mut tab.path, visit.path), selected };
+        let left = tab.visit();
         if back { &mut tab.forward } else { &mut tab.back }.push(left);
+        tab.path = visit.path;
+        let (disk, filter) = visit.search.unzip();
+        if disk.is_some() || tab.disk.is_some() {
+            tab.switch(disk);
+        }
+        tab.filter = filter.unwrap_or_default();
         tab.want = visit.selected;
-        tab.filter.clear();
         self.load(ctx, false);
     }
 
@@ -342,8 +410,40 @@ impl Pane {
         if tab.filter != filter {
             tab.filter = filter.to_owned();
             tab.to_top = true;
+            if tab.disk.is_some() {
+                // Прошлое найденное видно, пока не готово новое, если подходит и под него.
+                tab.seek = Some(Renew::IfOld);
+                tab.marks.clear();
+            }
             tab.arrange(view);
         }
+    }
+
+    /// Показывает папку целиком; поиск по диску закрывается.
+    pub fn clear_filter(&mut self) {
+        if self.tab().disk.is_some() {
+            self.search_on(None);
+            self.tab_mut().filter.clear();
+        } else {
+            self.set_filter("");
+        }
+    }
+
+    /// Ищет то же самое на всём диске или, без `disk`, снова в папке.
+    pub fn search_on(&mut self, disk: Option<PathBuf>) {
+        let tab = self.tab_mut();
+        if tab.disk == disk {
+            return;
+        }
+        if disk.is_some() {
+            // «Назад» из найденного ведёт в папку, из которой искали.
+            let left = tab.visit();
+            tab.back.push(left);
+            tab.forward.clear();
+        } else {
+            tab.back.pop_if(|visit| visit.path == tab.path && visit.search.is_none());
+        }
+        tab.switch(disk);
     }
 
     pub fn sort_by(&mut self, sort: SortBy) {
@@ -353,6 +453,13 @@ impl Pane {
             false => sort != SortBy::Name,
         };
         self.view.sort = sort;
+        self.arrange_all();
+    }
+
+    pub fn show_hidden(&mut self, on: bool) {
+        self.view.hidden = on;
+        // Поиск по диску скрытое пропускает, поэтому ищет заново.
+        self.tabs.iter_mut().filter(|t| t.disk.is_some()).for_each(|t| t.seek = Some(Renew::No));
         self.arrange_all();
     }
 

@@ -19,6 +19,19 @@ pub fn size(bytes: u64) -> String {
     format!("{} {}", text.replace('.', ","), UNITS[unit])
 }
 
+/// «1 234 567»: пробелы неразрывные.
+pub fn number(value: usize) -> String {
+    let digits = value.to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            text.push('\u{A0}');
+        }
+        text.push(digit);
+    }
+    text
+}
+
 /// Сейчас, как хранит Windows.
 pub fn now() -> u64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
