@@ -7,6 +7,7 @@ mod folder;
 mod format;
 mod gif;
 mod icons;
+mod menu;
 mod ops;
 mod pane;
 mod places;
@@ -20,7 +21,9 @@ mod shortcut;
 mod sizes;
 #[cfg(test)]
 mod tests;
+mod thumbs;
 mod version;
+mod watch;
 mod wheel;
 mod window;
 
@@ -40,7 +43,7 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     use_windows_font(&ctx);
     let animate = windows_animates();
     use_style(&ctx, animate);
-    let size = window::run(
+    let closed = window::run(
         window::Settings {
             title: "Проводник filer",
             size: saved.size,
@@ -55,8 +58,11 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     )?;
     if let Some(file) = &file {
         // Окно уже закрыто, сообщить об ошибке негде; в следующий раз будет обычный вид.
-        let _ = prefs::save(file, &app.prefs(size));
+        let _ = prefs::save(file, &app.prefs(closed.size));
     }
+    // Окна из меню Windows связаны с окном программы, поэтому оно исчезает последним.
+    menu::wait_for_windows();
+    drop(closed);
     Ok(())
 }
 

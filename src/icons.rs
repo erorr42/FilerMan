@@ -8,8 +8,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions};
 use windows_sys::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, HBITMAP,
-    ReleaseDC,
+    BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW,
+    HBITMAP, ReleaseDC,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
@@ -121,7 +121,7 @@ fn work(ctx: &egui::Context, requests: &Receiver<Request>, done: &Sender<Loaded>
     }
 }
 
-fn find(id: &IconId, pixels: usize) -> Option<ColorImage> {
+pub fn find(id: &IconId, pixels: usize) -> Option<ColorImage> {
     // Самое первое обращение готовит в Windows общий список значков. Если в это время спросит
     // и другой поток, он получит отказ, поэтому первый раз проходит один.
     static READY: Once = Once::new();
@@ -172,8 +172,8 @@ fn to_image(icon: HICON, pixels: usize) -> Option<ColorImage> {
     if unsafe { GetIconInfo(icon, &mut info) } == 0 {
         return None;
     }
-    let color = read_bitmap(info.hbmColor, pixels);
-    let mask = read_bitmap(info.hbmMask, pixels);
+    let color = read_bitmap(info.hbmColor, [pixels; 2]);
+    let mask = read_bitmap(info.hbmMask, [pixels; 2]);
     // SAFETY: GetIconInfo отдаёт копии картинок, освобождать их должны мы.
     unsafe {
         DeleteObject(info.hbmColor.cast());
@@ -197,30 +197,57 @@ fn to_image(icon: HICON, pixels: usize) -> Option<ColorImage> {
     Some(ColorImage::new([pixels, pixels], image))
 }
 
-fn read_bitmap(bitmap: HBITMAP, pixels: usize) -> Option<Vec<u32>> {
+/// Картинка любого размера, которую отдала Windows.
+pub fn picture(bitmap: HBITMAP) -> Option<ColorImage> {
+    let mut about = BITMAP::default();
+    // SAFETY: размер структуры указан верно.
+    let known = unsafe { GetObjectW(bitmap.cast(), size_of::<BITMAP>() as i32, (&raw mut about).cast()) };
+    let size = [about.bmWidth as usize, about.bmHeight.unsigned_abs() as usize];
+    if known == 0 || size[0] * size[1] == 0 {
+        return None;
+    }
+    let data = read_bitmap(bitmap, size)?;
+    let parts = |p: &u32| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, (p >> 24) as u8];
+    // Без прозрачности на её месте нули. С ней цвет обычно уже умножен на прозрачность,
+    // и тогда он не бывает ярче неё.
+    let solid = data.iter().all(|p| p >> 24 == 0);
+    let multiplied = data.iter().map(parts).all(|[r, g, b, a]| r.max(g).max(b) <= a);
+    let image = data
+        .iter()
+        .map(parts)
+        .map(|[r, g, b, a]| match (solid, multiplied) {
+            (true, _) => Color32::from_rgb(r, g, b),
+            (_, true) => Color32::from_rgba_premultiplied(r, g, b, a),
+            _ => Color32::from_rgba_unmultiplied(r, g, b, a),
+        })
+        .collect();
+    Some(ColorImage::new(size, image))
+}
+
+fn read_bitmap(bitmap: HBITMAP, [width, height]: [usize; 2]) -> Option<Vec<u32>> {
     if bitmap.is_null() {
         return None;
     }
     let mut info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: pixels as i32,
-            biHeight: -(pixels as i32),
+            biWidth: width as i32,
+            biHeight: -(height as i32),
             biPlanes: 1,
             biBitCount: 32,
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut data = vec![0u32; pixels * pixels];
-    // SAFETY: в буфере ровно pixels строк по pixels точек, как указано в info.
+    let mut data = vec![0u32; width * height];
+    // SAFETY: в буфере ровно height строк по width точек, как указано в info.
     let lines = unsafe {
         let dc = GetDC(null_mut());
         let lines = GetDIBits(
             dc,
             bitmap,
             0,
-            pixels as u32,
+            height as u32,
             data.as_mut_ptr().cast(),
             &mut info,
             DIB_RGB_COLORS,
@@ -228,7 +255,7 @@ fn read_bitmap(bitmap: HBITMAP, pixels: usize) -> Option<Vec<u32>> {
         ReleaseDC(null_mut(), dc);
         lines
     };
-    (lines as usize == pixels).then_some(data)
+    (lines as usize == height).then_some(data)
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        let view = View { sort: SortBy::Name, descending: false, hidden: false };
+        let view = View { sort: SortBy::Name, descending: false, hidden: false, tiles: false };
         let pane = PanePrefs { view, tabs: Vec::new(), current: 0 };
         Self { size: [1180.0, 720.0], two: true, active: 0, volume: 0.5, panes: [pane.clone(), pane] }
     }
@@ -81,6 +81,7 @@ fn parse(text: &str) -> Prefs {
                     }
                     "descending" => view.descending = value.parse().unwrap_or(view.descending),
                     "hidden" => view.hidden = value.parse().unwrap_or(view.hidden),
+                    "tiles" => view.tiles = value.parse().unwrap_or(view.tiles),
                     "current" => pane.current = value.parse().unwrap_or(0),
                     "tab" if pane.tabs.len() < MAX_TABS && Path::new(value).is_absolute() => {
                         pane.tabs.push(value.into());
@@ -107,8 +108,8 @@ fn to_text(prefs: &Prefs) -> String {
         // В строку запись не может не удаться.
         let _ = write!(
             text,
-            "sort.{n}={sort}\ndescending.{n}={}\nhidden.{n}={}\ncurrent.{n}={}\n",
-            pane.view.descending, pane.view.hidden, pane.current
+            "sort.{n}={sort}\ndescending.{n}={}\nhidden.{n}={}\ntiles.{n}={}\ncurrent.{n}={}\n",
+            pane.view.descending, pane.view.hidden, pane.view.tiles, pane.current
         );
         for tab in &pane.tabs {
             let _ = writeln!(text, "tab.{n}={}", tab.display());
@@ -127,7 +128,7 @@ mod tests {
         let file = folder.0.join("новая папка").join("settings.txt");
         assert_eq!(load(&file), Prefs::default());
         for (sort, _) in SORTS {
-            let view = View { sort, descending: true, hidden: true };
+            let view = View { sort, descending: true, hidden: true, tiles: true };
             let pane = PanePrefs { view, tabs: vec!["C:\\".into(), "D:\\а = б".into()], current: 1 };
             let panes = [pane, Prefs::default().panes[1].clone()];
             let prefs = Prefs { size: [1000.0, 700.0], two: false, active: 1, volume: 0.25, panes };

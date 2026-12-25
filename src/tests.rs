@@ -486,10 +486,7 @@ fn deletes_to_bin_and_restores() {
     h.key(Key::Delete, Modifiers::NONE);
     assert!(!left.join("кот.jpg").exists() && h.shows("В корзине: кот.jpg"), "{:?}", h.texts);
     assert_eq!(h.selected(0), Some("Отчёт 2.txt"));
-    // Shift+Delete приходит как «Вырезать» и тоже ведёт только в корзину.
-    h.quiet(vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::Cut]);
-    h.quiet(vec![Event::ModifiersChanged(Modifiers::NONE)]);
-    h.settle();
+    h.key(Key::Delete, Modifiers::NONE);
     assert!(!left.join("Отчёт 2.txt").exists());
     h.key(Key::Z, Modifiers::CTRL);
     h.key(Key::Z, Modifiers::CTRL);
@@ -503,6 +500,240 @@ fn deletes_to_bin_and_restores() {
     // У привычных папок и дисков слева меню без удаления.
     h.click_at(h.position("Документы"), PointerButton::Secondary, 1);
     assert!(h.shows("Открыть в новой вкладке") && h.texts.iter().filter(|(t, _)| t == "В корзину").count() == 1);
+}
+
+/// Shift+Delete приходит как «Вырезать».
+fn shift_delete(h: &mut Harness) {
+    h.quiet(vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::Cut]);
+    h.quiet(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    h.settle();
+}
+
+#[test]
+fn erases_only_after_a_yes() {
+    let (_folder, left, right) = sample("erase-ui");
+    let mut h = Harness::new(&left, &right);
+    h.click("кот.jpg");
+    let (cat, album) = (left.join("кот.jpg"), left.join("Альбом"));
+    // Отказ клавишей, кнопкой и клавишей Enter: сама она ничего не удаляет.
+    for no in 0..3 {
+        shift_delete(&mut h);
+        assert!(h.shows("Удалить насовсем?") && h.shows("«кот.jpg»"), "{:?}", h.texts);
+        match no {
+            0 => h.key(Key::Escape, Modifiers::NONE),
+            1 => h.click("Отмена"),
+            _ => h.key(Key::Enter, Modifiers::NONE),
+        }
+        assert!(cat.exists() && !h.shows("Удалить насовсем?"));
+    }
+    // Пока вопрос открыт, список не слушает ни мышь, ни клавиши.
+    shift_delete(&mut h);
+    let below = h.position("Альбом");
+    h.click_at(below, PointerButton::Primary, 2);
+    h.write("отчёт");
+    h.key(Key::Delete, Modifiers::NONE);
+    h.key(Key::End, Modifiers::NONE);
+    assert_eq!((h.path(0), h.chosen(0), h.names(0).len()), (left.as_path(), vec!["кот.jpg"], 5));
+    h.key(Key::ArrowLeft, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(!cat.exists() && h.shows("Удалено насовсем: кот.jpg"), "{:?}", h.texts);
+    assert_eq!(h.selected(0), Some("Отчёт 2.txt"));
+    h.key(Key::Z, Modifiers::CTRL);
+    assert!(h.shows("Отменять нечего") && !cat.exists(), "{:?}", h.texts);
+    // Из меню и мышью.
+    h.click_at(h.position("Альбом"), PointerButton::Secondary, 1);
+    h.click("Удалить насовсем…");
+    h.click("Удалить");
+    assert!(!album.exists());
+    assert_eq!(h.names(0), ["Музыка сборник", "Отчёт 2.txt", "отчёт 10.txt"]);
+    // И поверх просмотра.
+    h.click("Отчёт 2.txt");
+    h.key(Key::Space, Modifiers::NONE);
+    shift_delete(&mut h);
+    h.click("Отмена");
+    assert!(left.join("Отчёт 2.txt").exists() && h.app.preview.is_some());
+}
+
+#[test]
+fn offers_to_erase_where_there_is_no_bin() {
+    let (_folder, left, right) = sample("no-bin-ui");
+    let text = left.display().to_string();
+    let share = PathBuf::from(format!("\\\\localhost\\{}$\\{}", &text[..1], &text[3..]));
+    if !share.exists() {
+        eprintln!("общий доступ к диску закрыт, проверить нельзя");
+        return;
+    }
+    let mut h = Harness::new(&share, &right);
+    h.click("кот.jpg");
+    h.key(Key::Delete, Modifiers::NONE);
+    assert!(h.shows("Здесь нет корзины. Если удалить,") && left.join("кот.jpg").exists(), "{:?}", h.texts);
+    h.click("Отмена");
+    assert!(left.join("кот.jpg").exists());
+    h.key(Key::Delete, Modifiers::NONE);
+    h.click("Удалить");
+    assert!(!left.join("кот.jpg").exists() && h.shows("Удалено насовсем: кот.jpg"), "{:?}", h.texts);
+}
+
+#[test]
+fn asks_windows_for_its_menu() {
+    use crate::menu::{Answer, Ours, Target, What};
+    let (_folder, left, right) = sample("system");
+    let mut h = Harness::new(&left, &right);
+    let (cat, album) = (left.join("кот.jpg"), left.join("Альбом"));
+    let at = h.position("кот.jpg");
+    h.click_at(at, PointerButton::Secondary, 1);
+    h.click("Свойства");
+    let shift = Modifiers::SHIFT;
+    h.click("Альбом");
+    // Shift с правой кнопкой не выделяет всё между строками и не открывает своё меню.
+    h.click_with(at, PointerButton::Secondary, 1, shift);
+    assert!(!h.shows("Скопировать путь"));
+    assert_eq!(h.chosen(0), ["кот.jpg"]);
+    let cats = Target::Files(vec![cat.clone()]);
+    let shown = What::Show { at: (at.x as i32, at.y as i32), more: true };
+    assert_eq!(h.app.system, [(cats.clone(), What::Properties), (cats.clone(), shown)]);
+    // Меню относится ко всему выделенному, а без выделения — к папке.
+    h.key(Key::A, Modifiers::CTRL);
+    h.click_at(at, PointerButton::Secondary, 1);
+    h.click("Меню Windows…");
+    let Some((Target::Files(files), What::Show { more: false, .. })) = h.app.system.pop() else { panic!() };
+    assert_eq!(files.len(), 5);
+    h.key(Key::Enter, Modifiers::ALT);
+    assert!(matches!(h.app.system.pop(), Some((Target::Files(files), What::Properties)) if files.len() == 5));
+    assert!(h.app.opened.is_empty());
+    let below = h.position("отчёт 10.txt") + Vec2::new(0.0, 90.0);
+    h.click_with(below, PointerButton::Secondary, 1, shift);
+    assert!(matches!(h.app.system.pop(), Some((Target::Inside(path), _)) if path == left));
+
+    // Привычные команды из того меню выполняются здесь же и отменяются.
+    let ctx = h.ctx.clone();
+    h.app.obey(&ctx, Answer::Ours(Ours::Recycle, cats.clone()));
+    h.settle();
+    assert!(!cat.exists() && h.shows("В корзине: кот.jpg"), "{:?}", h.texts);
+    h.key(Key::Z, Modifiers::CTRL);
+    assert!(cat.exists());
+    h.app.obey(&ctx, Answer::Ours(Ours::Copy, cats));
+    h.app.obey(&ctx, Answer::Ours(Ours::Paste, Target::Files(vec![album.clone()])));
+    h.settle();
+    assert!(album.join("кот.jpg").exists());
+    h.app.obey(&ctx, Answer::Ours(Ours::Open, Target::Files(vec![album.clone()])));
+    h.settle();
+    assert_eq!(h.path(0), album);
+}
+
+#[test]
+fn shows_thumbnails_in_tiles() {
+    let folder = Folder::new("tiles");
+    (0..60).for_each(|i| folder.file(&format!("файл {i}.txt"), i));
+    std::fs::write(folder.0.join("А флаг.bmp"), crate::thumbs::tests::bmp(400, 200)).unwrap();
+    let empty = Folder::new("tiles-empty");
+    let mut h = Harness::new(&folder.0, &empty.0);
+    h.key(Key::Num2, Modifiers::CTRL);
+    assert!(h.app.panes[0].view.tiles && !h.app.panes[1].view.tiles);
+    h.wait("миниатюры", |h| !h.app.draws_thumbs());
+    // Первый ряд: плитки стоят рядом, а не друг под другом.
+    let at = |h: &Harness, name: &str| h.position(name);
+    let first = at(&h, "А флаг.bmp");
+    let cols = (0..60).take_while(|i| (at(&h, &format!("файл {i}.txt")).y - first.y).abs() < 1.0).count() + 1;
+    assert!(cols >= 3, "{cols}");
+    let below = cols - 1;
+    h.click("А флаг.bmp");
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(h.selected(0), Some(format!("файл {below}.txt").as_str()));
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(h.selected(0), Some(format!("файл {}.txt", below + 1).as_str()));
+    h.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(h.selected(0), Some("файл 0.txt"));
+    h.key(Key::ArrowLeft, Modifiers::NONE);
+    h.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(h.selected(0), Some("А флаг.bmp"));
+    h.key(Key::End, Modifiers::NONE);
+    assert!(h.shows("файл 59.txt") && !h.shows("А флаг.bmp"), "список прокрутился к последней плитке");
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(h.selected(0), Some("файл 59.txt"));
+    h.key(Key::Home, Modifiers::NONE);
+
+    // Рамка берёт прямоугольник, а не всё подряд: два столбца на две линии.
+    let from = at(&h, &format!("файл {}.txt", below + 1)) + Vec2::new(52.0, 0.0);
+    h.pull(from, first, Modifiers::NONE);
+    let mut expected = vec!["А флаг.bmp".to_owned(), "файл 0.txt".into()];
+    expected.extend([format!("файл {below}.txt"), format!("файл {}.txt", below + 1)]);
+    assert_eq!(h.chosen(0), expected);
+    // Shift по-прежнему выделяет подряд, двойной щелчок открывает, имя правится под картинкой.
+    h.click("файл 0.txt");
+    h.click_with(at(&h, "файл 3.txt"), PointerButton::Primary, 1, Modifiers::SHIFT);
+    assert_eq!(h.chosen(0).len(), 4);
+    h.double_click("файл 1.txt");
+    assert_eq!(h.app.opened, [folder.0.join("файл 1.txt")]);
+    h.click("файл 1.txt");
+    h.key(Key::F2, Modifiers::NONE);
+    h.write("я");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(folder.0.join("я.txt").exists(), "{:?}", h.texts);
+    assert_eq!(h.selected(0), Some("я.txt"));
+    h.key(Key::Num1, Modifiers::CTRL);
+    assert!(!h.app.panes[0].view.tiles && h.shows("я.txt"), "выделенное остаётся на виду");
+}
+
+#[test]
+fn makes_a_folder_and_names_it() {
+    let (_folder, left, right) = sample("new-ui");
+    let mut h = Harness::new(&left, &right);
+    // Отобранный список открывается целиком, иначе папку не было бы видно.
+    h.write("кот");
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    h.key(Key::N, Modifiers::CTRL | Modifiers::SHIFT);
+    assert!(left.join("Новая папка").is_dir(), "{:?}", h.texts);
+    h.write("Проекты");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(left.join("Проекты").is_dir() && !left.join("Новая папка").exists(), "{:?}", h.texts);
+    assert_eq!(h.selected(0), Some("Проекты"));
+    // Отмена возвращает имя, потом убирает папку.
+    h.key(Key::Z, Modifiers::CTRL);
+    assert!(left.join("Новая папка").is_dir());
+    h.key(Key::Z, Modifiers::CTRL);
+    assert!(!left.join("Новая папка").exists());
+    let outcome = crate::ops::Outcome { steps: std::mem::take(&mut h.app.binned), ..Default::default() };
+    crate::ops::tests::clean_bin(&outcome);
+    // Из меню пустого места, во вторую панель; Esc оставляет обычное имя.
+    h.click_at(h.position("Папка пуста") + Vec2::new(0.0, 60.0), PointerButton::Secondary, 1);
+    h.click_at(menu_item(&h, "Новая папка"), PointerButton::Primary, 1);
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.names(1), ["Новая папка"]);
+    assert!(right.join("Новая папка").is_dir());
+}
+
+/// Строка меню: такая же подпись есть и на кнопке внизу.
+fn menu_item(h: &Harness, text: &str) -> Pos2 {
+    let below = |y: f32| y < SIZE.y - 48.0;
+    h.texts.iter().find(|(t, at)| t == text && below(at.y)).unwrap_or_else(|| panic!("{:?}", h.texts)).1
+}
+
+/// Обычные программы дописывают файл, не меняя саму папку: раньше это было видно не сразу.
+#[test]
+fn sees_changes_of_a_file_at_once() {
+    let (folder, left, right) = sample("instant");
+    let mut h = Harness::new(&left, &right);
+    std::thread::sleep(Duration::from_millis(200));
+    h.settle();
+    folder.file("слева/кот.jpg", 5);
+    let started = std::time::Instant::now();
+    h.wait("новый размер", |h| h.app.panes[0].tab().listing.entries.iter().any(|e| e.size == 5));
+    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+}
+
+/// Справа открыта папка внутри той, что переименовывают слева.
+#[test]
+fn renames_a_folder_open_inside() {
+    let (_folder, left, _) = sample("open-inside");
+    let mut h = Harness::new(&left, &left.join("Альбом").join("Лето"));
+    std::thread::sleep(Duration::from_millis(200));
+    h.settle();
+    h.click("Альбом");
+    h.key(Key::F2, Modifiers::NONE);
+    h.write("Фото");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(left.join("Фото").join("Лето").is_dir(), "{:?}", h.texts);
 }
 
 #[test]
@@ -713,7 +944,7 @@ fn picture() {
     };
     let drives = [drive("C", 212, 476), drive("P", 640, 931)];
     let (dark, light) = (egui::Theme::Dark, egui::Theme::Light);
-    for (theme, name, open) in [(dark, "dark", false), (light, "light", false), (dark, "preview", true), (dark, "search", false)] {
+    for (theme, name, open) in [(dark, "dark", false), (light, "light", false), (dark, "preview", true), (dark, "search", false), (dark, "tiles", false), (light, "erase", false)] {
         let mut h = Harness::fresh(&left, &right);
         crate::use_windows_font(&h.ctx);
         h.ctx.set_theme(theme);
@@ -737,6 +968,13 @@ fn picture() {
                     let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
                     events.push(Event::PointerButton { pos, button, pressed, modifiers });
                 }
+            }
+            if i == 52 && name == "tiles" {
+                let (key, modifiers) = (Key::Num2, Modifiers::CTRL);
+                events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+            }
+            if i == 52 && name == "erase" {
+                events.extend([Event::ModifiersChanged(Modifiers::SHIFT), Event::Cut]);
             }
             if i == 52 && open {
                 let (key, modifiers) = (Key::Space, Modifiers::NONE);

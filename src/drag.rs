@@ -13,14 +13,13 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_DataObject, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
+    BHID_DataObject, SHDoDragDrop,
 };
 use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONUP};
-use windows_core::{HSTRING, Ref, Result, implement};
+use windows_core::{Ref, Result, implement};
 
-use crate::shell;
+use crate::{menu, shell};
 
 const CF_HDROP: u16 = 15;
 
@@ -125,17 +124,8 @@ pub fn launch(hwnd: isize, paths: Vec<PathBuf>) {
 
 /// Файлы в том виде, в каком их отдаёт сам Проводник: его понимают все программы.
 fn data_object(paths: &[PathBuf]) -> Result<IDataObject> {
-    // SAFETY: списки созданы здесь и освобождаются один раз, пустые отброшены.
-    unsafe {
-        let lists: Vec<*const ITEMIDLIST> = paths
-            .iter()
-            .map(|path| ILCreateFromPathW(&HSTRING::from(path.as_os_str())).cast_const())
-            .filter(|list| !list.is_null())
-            .collect();
-        let items = SHCreateShellItemArrayFromIDLists(&lists);
-        lists.iter().for_each(|&list| ILFree(Some(list)));
-        items?.BindToHandler(None, &BHID_DataObject)
-    }
+    // SAFETY: OLE открыт вызывающим.
+    unsafe { menu::items(paths)?.BindToHandler(None, &BHID_DataObject) }
 }
 
 fn files_of(data: Option<&IDataObject>) -> Vec<PathBuf> {
@@ -320,9 +310,7 @@ pub mod tests {
             // И наоборот: наш набор принимает папка так, как это делает Проводник.
             let to = folder.0.join("в Проводнике");
             std::fs::create_dir(&to).unwrap();
-            let list = ILCreateFromPathW(&HSTRING::from(to.as_os_str()));
-            let place = SHCreateShellItemArrayFromIDLists(&[list.cast_const()]).unwrap().GetItemAt(0).unwrap();
-            ILFree(Some(list));
+            let place = menu::items(std::slice::from_ref(&to)).unwrap().GetItemAt(0).unwrap();
             let explorer: IDropTarget = place.BindToHandler(None, &BHID_SFUIObject).unwrap();
             let data = data_object(&paths).unwrap();
             let (left, mut effect) = (MODIFIERKEYS_FLAGS(1), DROPEFFECT_COPY);

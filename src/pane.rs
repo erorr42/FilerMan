@@ -183,16 +183,17 @@ impl Tab {
 
     /// Рамка: выделяет строки `rows`. `before` было выделено раньше: с Ctrl (`flip`) рамка
     /// меняет выделение на обратное, иначе добавляет к нему.
-    pub fn mark_rows(&mut self, rows: std::ops::Range<usize>, end: usize, before: &HashSet<OsString>, flip: bool) {
+    pub fn mark_rows(&mut self, rows: &[usize], end: usize, before: &HashSet<OsString>, flip: bool) {
         let mut marks = before.clone();
-        for name in rows.clone().filter_map(|row| self.entry(row)).map(|e| e.name.clone()) {
+        for name in rows.iter().filter_map(|&row| self.entry(row)).map(|e| e.name.clone()) {
             if !marks.remove(&name) || !flip {
                 marks.insert(name);
             }
         }
         self.want = None;
         self.want_marks.clear();
-        self.cursor = if rows.is_empty() || marks.is_empty() { None } else { Some(end.clamp(rows.start, rows.end - 1)) };
+        let near = rows.iter().copied().min_by_key(|row| row.abs_diff(end));
+        self.cursor = near.filter(|_| !marks.is_empty());
         self.anchor = self.selected_name();
         self.marks = marks;
     }
@@ -470,6 +471,13 @@ impl Pane {
         };
         self.view.sort = sort;
         self.arrange_all();
+    }
+
+    pub fn show_tiles(&mut self, on: bool) {
+        self.view.tiles = on;
+        let tab = self.tab_mut();
+        tab.reveal = tab.cursor.is_some();
+        tab.to_top = !tab.reveal;
     }
 
     pub fn show_hidden(&mut self, on: bool) {

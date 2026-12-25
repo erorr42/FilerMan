@@ -108,6 +108,8 @@ pub struct View {
     pub sort: SortBy,
     pub descending: bool,
     pub hidden: bool,
+    /// Плитки с миниатюрами вместо строк.
+    pub tiles: bool,
 }
 
 pub enum Update {
@@ -402,7 +404,7 @@ pub mod tests {
         }
     }
 
-    pub const VIEW: View = View { sort: SortBy::Name, descending: false, hidden: false };
+    pub const VIEW: View = View { sort: SortBy::Name, descending: false, hidden: false, tiles: false };
 
     fn names(listing: &Listing) -> Vec<&str> {
         listing.shown.iter().map(|&i| &*listing.entries[i as usize].text).collect()

@@ -89,13 +89,20 @@ struct Open {
     whole: Instant,
 }
 
-/// Показывает окно и работает, пока его не закроют. Возвращает последний размер окна.
+/// Окно, которое закрыл пользователь: оно уже спрятано, но ещё существует.
+pub struct Closed {
+    /// Последний размер окна.
+    pub size: [f64; 2],
+    _window: Option<Window>,
+}
+
+/// Показывает окно и работает, пока его не закроют.
 pub fn run(
     settings: Settings,
     ctx: egui::Context,
     on_open: impl FnOnce(isize) + 'static,
     ui: impl FnMut(&mut egui::Ui),
-) -> Result<[f64; 2], winit::error::EventLoopError> {
+) -> Result<Closed, winit::error::EventLoopError> {
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let beat = Beat::start(move || _ = proxy.send_event(Wake::Beat));
@@ -121,7 +128,11 @@ pub fn run(
         modifiers: ModifiersState::empty(),
     };
     event_loop.run_app(&mut runner)?;
-    Ok(runner.settings.size)
+    let window = runner.open.map(|open| open.window);
+    if let Some(window) = &window {
+        window.set_visible(false);
+    }
+    Ok(Closed { size: runner.settings.size, _window: window })
 }
 
 impl<F: FnMut(&mut egui::Ui)> Runner<F> {

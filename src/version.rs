@@ -8,7 +8,9 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     GetDC, GetDeviceCaps, LOGPIXELSX, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, ReleaseDC, ScreenToClient,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -41,6 +43,28 @@ fn build() -> u32 {
 
 pub fn is_11() -> bool {
     build() >= 22000
+}
+
+/// Меню Windows в тёмной теме тоже тёмное. Имени у этих функций нет, только номера;
+/// где их нет, меню останется светлым.
+#[cfg_attr(test, allow(dead_code))]
+pub fn allow_dark_menus() {
+    if build() < 17763 {
+        return;
+    }
+    let uxtheme: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
+    // SAFETY: номера и виды функций не меняются с версии 1809; единица значит «как в системе».
+    unsafe {
+        let uxtheme = LoadLibraryExW(uxtheme.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if uxtheme.is_null() {
+            return;
+        }
+        let find = |number: usize| GetProcAddress(uxtheme, number as *const u8);
+        if let (Some(allow), Some(refresh)) = (find(135), find(136)) {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(i32) -> i32>(allow)(1);
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(refresh)();
+        }
+    }
 }
 
 type DpiForWindow = unsafe extern "system" fn(HWND) -> u32;
