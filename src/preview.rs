@@ -13,8 +13,7 @@ use egui::{
 use windows::Win32::Foundation::{GENERIC_READ, PROPERTYKEY, SIZE};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGR,
-    GUID_WICPixelFormat32bppPRGBA,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppPRGBA,
     IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
     WICBitmapIgnoreAlpha, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
@@ -729,18 +728,11 @@ fn names(path: &Path) -> [String; 2] {
 pub fn convert(factory: &IWICImagingFactory, source: &IWICBitmapSource) -> windows::core::Result<IWICBitmapSource> {
     // SAFETY: обычные вызовы с действительными объектами.
     unsafe {
-        let turn = |source: &IWICBitmapSource, format| -> windows::core::Result<IWICBitmapSource> {
-            let converter = factory.CreateFormatConverter()?;
-            let (dither, palette) = (WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom);
-            converter.Initialize(source, format, dither, None, 0.0, palette)?;
-            converter.cast()
-        };
-        if source.GetPixelFormat()? == GUID_WICPixelFormat32bppBGR {
-            // Из этого вида напрямую Windows не меняет местами красный и синий.
-            let source = turn(source, &GUID_WICPixelFormat24bppBGR)?;
-            return turn(&source, &GUID_WICPixelFormat32bppPRGBA);
-        }
-        turn(source, &GUID_WICPixelFormat32bppPRGBA)
+        let converter = factory.CreateFormatConverter()?;
+        let format = &GUID_WICPixelFormat32bppPRGBA;
+        let (dither, palette) = (WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom);
+        converter.Initialize(source, format, dither, None, 0.0, palette)?;
+        converter.cast()
     }
 }
 
@@ -760,7 +752,8 @@ pub fn shrink(
             [w, h] = [w, h].map(|side| ((f64::from(side) * fit) as u32).max(1));
             let scaler = factory.CreateBitmapScaler()?;
             scaler.Initialize(&source, w, h, WICBitmapInterpolationModeFant)?;
-            source = scaler.cast()?;
+            // Уменьшение само меняет местами красный и синий: приводим к нужному виду снова.
+            source = convert(factory, &scaler)?;
         }
         let mut bytes = vec![0u8; w as usize * h as usize * 4];
         source.CopyPixels(std::ptr::null(), w * 4, &mut bytes)?;
@@ -857,7 +850,8 @@ fn picture(
         let result = if frame.GetPixelFormat()? == GUID_WICPixelFormat24bppBGR {
             convert(factory, &resize(&source)?)?
         } else {
-            resize(&convert(factory, &source)?)?
+            // Уменьшение само меняет местами красный и синий, поэтому приводим дважды.
+            convert(factory, &resize(&convert(factory, &source)?)?)?
         };
         let mut bytes = vec![0u8; small_w as usize * small_h as usize * 4];
         result.CopyPixels(std::ptr::null(), small_w * 4, &mut bytes)?;
@@ -1029,17 +1023,37 @@ pub mod tests {
         }
     }
 
+    /// Картинка с прозрачностью, целиком и уменьшенная: красный остаётся красным.
     #[test]
-    fn keeps_colors_without_transparency() {
-        // SAFETY: COM в этом потоке остаётся включённым до его конца, размер буфера верный.
+    fn keeps_colors_when_shrinking() {
+        let folder = Folder::new("colors");
+        let path = folder.0.join("a.bmp");
+        let orange = Color32::from_rgb(253, 164, 0);
+        for bits in [24u32, 32] {
+            let (side, row) = (64u32, (64 * bits / 8).next_multiple_of(4));
+            let mut file = b"BM".to_vec();
+            for value in [54 + row * side, 0, 54, 40, side, side, 1 | bits << 16, 0, row * side, 0, 0, 0, 0] {
+                file.extend(value.to_le_bytes());
+            }
+            file.extend([0, 164, 253, 255][..bits as usize / 8].repeat((side * side) as usize));
+            std::fs::write(&path, file).unwrap();
+            for limit in [64, 20] {
+                let Content::Picture { image, .. } = open(&path, [limit; 2]) else { panic!() };
+                assert_eq!(image.resolution(), [limit as usize; 2]);
+                assert!(image.pixels().iter().all(|c| *c == orange), "{bits} {limit} {:?}", image.pixels()[0]);
+            }
+        }
+        // То же для обложек и GIF.
+        // SAFETY: COM в этом потоке включён, размер буфера верный.
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let factory: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
-            let orange = [0, 164, 253, 0];
-            let bitmap = factory.CreateBitmapFromMemory(1, 1, &GUID_WICPixelFormat32bppBGR, 4, &orange).unwrap();
-            let image = shrink(&factory, &convert(&factory, &bitmap).unwrap(), [9, 9]).unwrap();
-            assert_eq!(image.pixels(), [Color32::from_rgb(253, 164, 0)]);
+            let bytes = orange.to_array().repeat(64 * 64);
+            let format = &GUID_WICPixelFormat32bppPRGBA;
+            let bitmap = factory.CreateBitmapFromMemory(64, 64, format, 256, &bytes).unwrap();
+            for limit in [64, 20] {
+                assert_eq!(shrink(&factory, &bitmap, [limit; 2]).unwrap().pixels()[0], orange);
+            }
         }
     }
 }
