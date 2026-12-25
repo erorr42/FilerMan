@@ -36,7 +36,13 @@ const SORTS: [(SortBy, &str); 3] =
     [(SortBy::Name, "name"), (SortBy::Size, "size"), (SortBy::Modified, "modified")];
 
 pub fn path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("filer").join("settings.txt"))
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("filerman").join("settings.txt"))
+}
+
+/// До версии 0.1.1 программа называлась filer, и настройки лежали в папке с этим именем.
+pub fn load_own(path: &Path) -> Prefs {
+    let old = path.parent().map(|folder| folder.with_file_name("filer").join("settings.txt"));
+    load(old.as_deref().filter(|old| !path.exists() && old.exists()).unwrap_or(path))
 }
 
 pub fn load(path: &Path) -> Prefs {
@@ -135,6 +141,18 @@ mod tests {
             save(&file, &prefs).unwrap();
             assert_eq!(load(&file), prefs);
         }
+    }
+
+    #[test]
+    fn keeps_settings_from_the_old_name() {
+        let folder = crate::folder::tests::Folder::new("prefs-old");
+        let [old, new] = ["filer", "filerman"].map(|name| folder.0.join(name).join("settings.txt"));
+        let [before, after] = [0.25, 0.75].map(|volume| Prefs { volume, ..Prefs::default() });
+        assert_eq!(load_own(&new), Prefs::default());
+        save(&old, &before).unwrap();
+        assert_eq!(load_own(&new), before);
+        save(&new, &after).unwrap();
+        assert_eq!((load_own(&new), load(&old)), (after, before));
     }
 
     #[test]

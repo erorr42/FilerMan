@@ -13,11 +13,11 @@ $env:CARGO_ENCODED_RUSTFLAGS = @(
     '-Ctarget-feature=+crt-static'
     "--remap-path-prefix=$env:USERPROFILE=user"
     "--remap-path-prefix=$cargoHome=cargo"
-    "--remap-path-prefix=$PSScriptRoot=filer"
+    "--remap-path-prefix=$PSScriptRoot=filerman"
 ) -join [char]0x1f
 $builds = @(
-    @{ Triple = 'x86_64-pc-windows-msvc'; Exe = 'filer.exe'; Zip = 'x64' }
-    @{ Triple = 'i686-pc-windows-msvc'; Exe = 'filer-32.exe'; Zip = 'x86' }
+    @{ Triple = 'x86_64-pc-windows-msvc'; Exe = 'FilerMan.exe'; Zip = 'x64' }
+    @{ Triple = 'i686-pc-windows-msvc'; Exe = 'FilerMan-32.exe'; Zip = 'x86' }
 )
 try {
     cargo build --release --locked --target $builds[0].Triple --target $builds[1].Triple
@@ -28,7 +28,7 @@ try {
 
 New-Item -ItemType Directory -Force dist | Out-Null
 foreach ($build in $builds) {
-    $built = Join-Path $target "$($build.Triple)\release\filer.exe"
+    $built = Join-Path $target "$($build.Triple)\release\filerman.exe"
     $bytes = [IO.File]::ReadAllBytes($built)
     foreach ($encoding in [Text.Encoding]::GetEncoding(28591), [Text.Encoding]::Unicode) {
         if ($encoding.GetString($bytes).IndexOf("\$env:USERNAME\", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
@@ -37,7 +37,7 @@ foreach ($build in $builds) {
     }
     $exe = "dist\$($build.Exe)"
     Copy-Item $built $exe -Force
-    $zip = "dist\filer-$version-$($build.Zip).zip"
+    $zip = "dist\FilerMan-$version-$($build.Zip).zip"
     Compress-Archive -Path $exe, LICENSE, THIRD-PARTY.txt -DestinationPath $zip -Force
     "$zip  SHA256 $((Get-FileHash $zip).Hash)"
 }

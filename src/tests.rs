@@ -774,7 +774,7 @@ fn own_title_bar_controls_the_window() {
     h.quiet(gone);
     assert_eq!(std::mem::take(&mut h.asked), [ViewportCommand::Maximized(true)]);
 
-    let title = h.position("Проводник");
+    let title = h.position("FilerMan");
     h.click_at(title, left_button, 1);
     assert!(h.asked.is_empty());
     h.click_at(title, left_button, 2);

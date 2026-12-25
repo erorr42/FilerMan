@@ -1414,7 +1414,7 @@ impl App {
         let mark = Rect::from_center_size(Pos2::new(all.left() + 27.0, y), Vec2::new(18.0, 14.0));
         folder_mark(ui, mark);
         let at = Pos2::new(all.left() + 45.0, y);
-        text(ui, at, all.left() + SIDE, "Проводник", 14.5, ui.visuals().text_color());
+        text(ui, at, all.left() + SIDE, "FilerMan", 14.5, ui.visuals().text_color());
 
         let mut right = all.right();
         for (what, hint) in

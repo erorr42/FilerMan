@@ -35,7 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 fn main() -> Result<(), winit::error::EventLoopError> {
     let ctx = egui::Context::default();
     let file = prefs::path();
-    let saved = file.as_deref().map(prefs::load).unwrap_or_default();
+    let saved = file.as_deref().map(prefs::load_own).unwrap_or_default();
     // Папки начинают читаться раньше окна, чтобы список был готов к первому кадру.
     let mut app = app::App::new(&ctx, &saved);
     let hwnd = app.window.clone();
@@ -45,7 +45,7 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     use_style(&ctx, animate);
     let closed = window::run(
         window::Settings {
-            title: "Проводник filer",
+            title: "FilerMan",
             size: saved.size,
             min_size: prefs::MIN_SIZE,
             icon: 1,

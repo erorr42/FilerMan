@@ -1,6 +1,6 @@
-# Проводник filer
+# FilerMan
 
-Быстрый проводник для Windows 10 и 11 с двумя панелями и вкладками. Написан на Rust,
+FilerMan — быстрый проводник для Windows 10 и 11 с двумя панелями и вкладками. Написан на Rust,
 состоит из одного файла и не требует установки.
 
 ![Две панели, размеры папок](docs/dark.png)
@@ -67,8 +67,8 @@ Delete отправляет в корзину. Удалить насовсем �
 
 | Файл | Для чего |
 |---|---|
-| `filer-…-x64.zip` | обычные 64-битные Windows 10 и 11, Windows 11 на ARM |
-| `filer-…-x86.zip` | 32-битная Windows 10 и Windows 10 на ARM |
+| `FilerMan-…-x64.zip` | обычные 64-битные Windows 10 и 11, Windows 11 на ARM |
+| `FilerMan-…-x86.zip` | 32-битная Windows 10 и Windows 10 на ARM |
 
 Распакуйте архив и запустите программу. У неё нет цифровой подписи, поэтому Windows может показать
 предупреждение. Чтобы продолжить, нажмите «Подробнее» → «Выполнить в любом случае».
@@ -78,7 +78,7 @@ Windows 10 22H2, на остальных системах её ещё не за�
 
 ## Что стоит знать
 
-- Программа ничего не отправляет в интернет. Настройки хранятся в `%APPDATA%\filer\settings.txt`.
+- Программа ничего не отправляет в интернет. Настройки хранятся в `%APPDATA%\filerman\settings.txt`.
 - То, что сделано командами из меню Windows, например распаковку архива, программа отменить не может.
 - Пока папка открыта, другие программы не смогут переименовать папку, в которой она лежит. Сама программа может.
 - На флешках, внешних и сетевых дисках изменения видны примерно через секунду, а новый размер файла — после возвращения в окно или по F5: так диск можно безопасно извлечь.
@@ -115,6 +115,33 @@ powershell -ExecutionPolicy Bypass -File release.ps1
 
 Файл `assets/app.res` уже собран. Если изменить значок, `app.rc` или `app.manifest`, пересоберите его
 командой `rc /fo app.res app.rc` в папке `assets`.
+
+## Подпись программы (Code signing policy)
+
+Сейчас выпуски не подписаны. Мы готовим заявку на бесплатную подпись для открытых проектов.
+Если её одобрят, подпись будут предоставлять [SignPath.io](https://about.signpath.io) и
+[SignPath Foundation](https://signpath.org), и здесь появится запись:
+“Free code signing provided by SignPath.io, certificate by SignPath Foundation”.
+
+- **Что подписывается:** только программы, которые [GitHub Actions](https://github.com/erorr42/FilerMan/actions) собрал из кода этого репозитория.
+- **Кто меняет и проверяет код:** [erorr42](https://github.com/erorr42). Чужие изменения попадают в код только после проверки.
+- **Кто разрешает подпись каждого выпуска:** [erorr42](https://github.com/erorr42).
+- **Личные данные:** программа не передаёт никаких сведений другим компьютерам в сети, если об этом прямо не попросил тот, кто её установил или использует.
+
+<details>
+<summary>Code signing policy in English</summary>
+
+Releases are not signed yet. We are preparing an application for free code signing for open source
+projects. If it is approved, signing will be provided by [SignPath.io](https://about.signpath.io) and
+[SignPath Foundation](https://signpath.org), and this section will say:
+“Free code signing provided by SignPath.io, certificate by SignPath Foundation”.
+
+- **What gets signed:** only programs built by [GitHub Actions](https://github.com/erorr42/FilerMan/actions) from the code in this repository.
+- **Committers and reviewers:** [erorr42](https://github.com/erorr42). Changes from other people are reviewed before they are accepted.
+- **Approvers:** [erorr42](https://github.com/erorr42) approves the signing of every release.
+- **Privacy policy:** this program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+</details>
 
 ## Лицензия
 
