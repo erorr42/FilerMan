@@ -15,6 +15,7 @@ use egui::{
     ViewportCommand,
 };
 
+use crate::drag::{self, Over};
 use crate::folder::{Entry, Known, SortBy, Watcher};
 use crate::format;
 use crate::icons::{self, IconId, Icons};
@@ -97,6 +98,14 @@ enum Action {
     Look,
 }
 
+/// Куда упадут файлы, если отпустить кнопку сейчас.
+struct Landing {
+    path: PathBuf,
+    pane: Option<usize>,
+    /// Что подсветить.
+    rect: Rect,
+}
+
 /// Рамка, которой выделяют файлы с зажатой левой кнопкой.
 struct Band {
     pane: usize,
@@ -170,6 +179,9 @@ pub struct App {
     history: Vec<(String, Vec<Step>)>,
     rename: Option<Rename>,
     band: Option<Band>,
+    /// Файлы, которые держат над окном, и место под ними.
+    over: Option<Over>,
+    landing: Option<Landing>,
     /// Просмотр открыт и следует за выделением.
     pub preview: Option<Preview>,
     errors: (Sender<String>, Receiver<String>),
@@ -223,6 +235,8 @@ impl App {
             history: Vec::new(),
             rename: None,
             band: None,
+            over: None,
+            landing: None,
             preview: None,
             errors: channel(),
             actions: Vec::new(),
@@ -274,6 +288,8 @@ impl App {
         }
         self.search(&ctx);
         self.count(&ctx);
+        self.over = drag::over();
+        self.landing = None;
 
         let all = ui.max_rect();
         ui.painter().rect_filled(all, 0.0, ui.visuals().panel_fill);
@@ -301,6 +317,7 @@ impl App {
             let line = Stroke::new(1.0, ui.visuals().window_stroke.color);
             ui.painter().hline(all.x_range(), all.top() + 0.5, line);
         }
+        self.landing_ui(&ctx);
         self.preview_ui(&ctx, rest_of(all));
         // Строка исчезла или открыта другая папка: править больше нечего.
         self.rename.take_if(|rename| !rename.drawn && !rename.fresh);
@@ -1265,14 +1282,16 @@ impl App {
                 let row = side_row(ui, &drive.title, icon, here == drive.root, Some(drive.space));
                 chosen.push((row, &drive.root));
             }
-            for (response, path) in chosen {
+            let chosen: Vec<_> = chosen.into_iter().map(|(response, path)| (response, path.clone())).collect();
+            for (response, path) in &chosen {
+                self.offer_landing(ui, response.rect, path, None);
                 if response.clicked() {
                     self.actions.push(Action::Go(path.clone()));
                 }
                 if response.middle_clicked() {
                     self.actions.push(Action::NewTab(self.active, path.clone()));
                 }
-                folder_menu(&response, &mut self.actions, self.active, path, None, false);
+                folder_menu(response, &mut self.actions, self.active, path, None, false);
             }
         });
     }
@@ -1400,6 +1419,11 @@ impl App {
     fn list_ui(&mut self, ui: &mut Ui, n: usize) {
         let rect = ui.max_rect();
         let tab = self.panes[n].tab();
+        if tab.disk.is_none() {
+            let path = tab.path.clone();
+            self.offer_landing(ui, rect, &path, Some(n));
+        }
+        let tab = self.panes[n].tab();
         let count = tab.listing.shown.len();
         if let Some(note) = note(tab) {
             let color = if tab.listing.error.is_some() { ERROR } else { ui.visuals().weak_text_color() };
@@ -1484,8 +1508,75 @@ impl App {
         tab.to_top = false;
     }
 
+    /// Под мышью с файлами оказалась папка `path`. Последняя из вызванных в кадре важнее.
+    fn offer_landing(&mut self, ui: &Ui, rect: Rect, path: &Path, pane: Option<usize>) {
+        let Some(over) = &self.over else { return };
+        let at = Pos2::new(over.at.0 as f32, over.at.1 as f32) / ui.ctx().pixels_per_point();
+        let seen = rect.intersect(ui.clip_rect());
+        if seen.contains(at) && self.preview.is_none() {
+            let rect = rect.shrink(1.0);
+            self.landing = Some(Landing { path: path.to_owned(), pane, rect });
+        }
+    }
+
+    /// Подсвечивает место и пишет, что произойдёт; если кнопку отпустили, выполняет.
+    fn landing_ui(&mut self, ctx: &egui::Context) {
+        let Some(over) = self.over.take() else { return };
+        let landing = self.landing.take().and_then(|l| Some((over.cut(&l.path)?, l)));
+        drag::answer(landing.as_ref().map(|(cut, _)| *cut));
+        let Some((cut, Landing { path, pane, rect })) = landing else { return };
+        if over.dropped {
+            if let Some(n) = pane {
+                self.active = n;
+            }
+            self.message = None;
+            return self.transfer(ctx, over.paths.to_vec(), path, cut);
+        }
+        let visuals = ctx.global_style().visuals.clone();
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("landing")));
+        let line = Stroke::new(1.5, ACCENT);
+        painter.rect(rect, 8.0, ACCENT.gamma_multiply(0.10), line, StrokeKind::Inside);
+        let what = match &over.paths[..] {
+            [path] => name_of(path),
+            paths => format::count(paths.len(), OBJECTS),
+        };
+        let verb = if cut { "Переместить" } else { "Копировать" };
+        let title = format!("{verb} в «{}»", name_of(&path));
+        let font = FontId::proportional(13.0);
+        let lines = [(title, visuals.text_color()), (what, visuals.weak_text_color())].map(|(line, color)| {
+            let mut job = LayoutJob::simple_singleline(line, font.clone(), color);
+            job.wrap = TextWrapping::truncate_at_width(320.0);
+            painter.layout_job(job)
+        });
+        let width = lines[0].size().x.max(lines[1].size().x) + 22.0;
+        let size = Vec2::new(width, 44.0);
+        let at = Pos2::new(over.at.0 as f32, over.at.1 as f32) / ctx.pixels_per_point();
+        // У края окна подпись переходит на другую сторону мыши.
+        let all = ctx.content_rect();
+        let min = Pos2::new(
+            (at.x + 18.0).min(all.right() - size.x - 6.0),
+            if at.y + 70.0 > all.bottom() { at.y - 54.0 } else { at.y + 18.0 },
+        );
+        let card = Rect::from_min_size(min, size);
+        let border = Stroke::new(1.0, visuals.window_stroke.color);
+        painter.rect(card, 8.0, visuals.window_fill, border, StrokeKind::Inside);
+        for (i, line) in lines.into_iter().enumerate() {
+            painter.galley(card.min + Vec2::new(11.0, 5.0 + 17.0 * i as f32), line, ACCENT);
+        }
+    }
+
     /// Рамка дошла до края списка: на сколько его прокрутить в этом кадре.
     fn band_scroll(&self, ui: &Ui, rect: Rect, n: usize) -> Option<f32> {
+        if let Some(over) = &self.over {
+            // С файлами в руках список прокручивается у самых краёв, изнутри.
+            let at = Pos2::new(over.at.0 as f32, over.at.1 as f32) / ui.ctx().pixels_per_point();
+            let near = if at.y < rect.top() + 24.0 { -400.0 } else { 400.0 };
+            if !rect.contains(at) || rect.shrink2(Vec2::new(0.0, 24.0)).contains(at) {
+                return None;
+            }
+            ui.ctx().request_repaint();
+            return Some(near * ui.input(|i| i.stable_dt).min(0.05));
+        }
         self.band.as_ref().filter(|band| band.pane == n)?;
         let y = ui.input(|i| i.pointer.latest_pos())?.y;
         let past = if y < rect.top() { y - rect.top() } else { (y - rect.bottom()).max(0.0) };
@@ -1543,7 +1634,7 @@ impl App {
     fn row_ui(&mut self, ui: &mut Ui, n: usize, row: usize, largest: u64) -> bool {
         let width = ui.available_width();
         let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW), row_sense(ui));
-        let pulled = response.drag_started_by(PointerButton::Primary);
+        let mut pulled = response.drag_started_by(PointerButton::Primary);
         let tab = self.panes[n].tab();
         let Some(entry) = tab.entry(row) else { return pulled };
         let visuals = ui.visuals();
@@ -1613,7 +1704,26 @@ impl App {
             self.actions.push(Action::NewTab(n, path.clone()));
         }
         let one = tab.marks.len() <= 1;
+        if pulled {
+            // За значок, имя и выделенную строку тянется файл, с пустой части строки — рамка.
+            let font = FontId::proportional(14.0);
+            let name = ui.painter().layout_no_wrap(entry.text.to_string(), font, color).size().x;
+            let end = (columns.name.0 + name + 6.0).min(columns.name.1);
+            let from = ui.input(|i| i.pointer.press_origin()).map_or(end, |at| at.x);
+            if selected || (columns.name.0 - 26.0..end).contains(&from) {
+                pulled = false;
+                if !selected {
+                    let tab = self.panes[n].tab_mut();
+                    tab.move_cursor(row);
+                    tab.reveal = false;
+                }
+                self.active = n;
+                self.leave_omni(ui.ctx());
+                drag::begin(self.selected_paths());
+            }
+        }
         if is_dir {
+            self.offer_landing(ui, back, &path, None);
             folder_menu(&response, &mut self.actions, n, &path, Some(one), found);
         } else {
             response.context_menu(|ui| {

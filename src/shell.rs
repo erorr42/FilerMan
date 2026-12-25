@@ -213,7 +213,7 @@ fn drop_list(paths: &[PathBuf]) -> Vec<u8> {
 
 /// # Safety
 /// `files` должен указывать на список DROPFILES в общей памяти.
-unsafe fn read_drop(files: HDROP) -> Vec<PathBuf> {
+pub unsafe fn read_drop(files: HDROP) -> Vec<PathBuf> {
     // SAFETY: длина буфера берётся у самой функции, плюс место под ноль.
     unsafe {
         let count = DragQueryFileW(files, u32::MAX, null_mut(), 0);

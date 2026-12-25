@@ -2,6 +2,7 @@
 
 mod app;
 mod beat;
+mod drag;
 mod folder;
 mod format;
 mod icons;

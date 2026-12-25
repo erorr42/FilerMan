@@ -32,6 +32,7 @@ use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
 use winit::window::{Icon, Window, WindowId};
 
 use crate::beat::Beat;
+use crate::drag;
 use crate::ops::Busy;
 use crate::raster::{Area, Canvas};
 use crate::shell;
@@ -219,6 +220,11 @@ impl<F: FnMut(&mut egui::Ui)> Runner<F> {
                 _ => {}
             }
         }
+        let paths = drag::take_out();
+        if !paths.is_empty() {
+            // Дальше мышь ведёт Windows: для содержимого окна она ушла.
+            drag::launch(open.hwnd, paths);
+        }
         if let Some(when) = Instant::now().checked_add(delay) {
             self.schedule(when);
         }
@@ -254,6 +260,8 @@ impl<F: FnMut(&mut egui::Ui)> ApplicationHandler<Wake> for Runner<F> {
             .with_min_inner_size(LogicalSize::new(min_w, min_h))
             .with_window_icon(icon(self.settings.icon, SM_CXSMICON))
             .with_taskbar_icon(icon(self.settings.icon, SM_CXICON))
+            // Приём файлов у программы свой: ей нужно знать, куда именно их бросают.
+            .with_drag_and_drop(false)
             .with_visible(false);
         let window = match event_loop.create_window(attributes) {
             Ok(window) => window,
@@ -271,6 +279,7 @@ impl<F: FnMut(&mut egui::Ui)> ApplicationHandler<Wake> for Runner<F> {
         if let Some(on_open) = self.on_open.take() {
             on_open(hwnd);
         }
+        drag::register(hwnd, &self.ctx);
         let input = egui_winit::State::new(
             self.ctx.clone(),
             egui::ViewportId::ROOT,
@@ -301,6 +310,12 @@ impl<F: FnMut(&mut egui::Ui)> ApplicationHandler<Wake> for Runner<F> {
             // Рисуем сразу: через очередь Windows кадр мог бы опоздать к этому обновлению.
             Wake::Beat if self.asked.take().is_some() => self.redraw(true),
             Wake::Beat => {}
+        }
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(open) = &self.open {
+            drag::unregister(open.hwnd);
         }
     }
 

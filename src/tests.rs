@@ -852,6 +852,11 @@ impl Harness {
         self.quiet(vec![Event::PointerButton { pos, button, pressed, modifiers }]);
     }
 
+    /// Пустая часть строки: правее имени, но левее размера.
+    fn blank(&self, text: &str) -> Pos2 {
+        Pos2::new(440.0, self.position(text).y)
+    }
+
     /// Ведёт мышь с зажатой левой кнопкой и отпускает её.
     fn pull(&mut self, from: Pos2, to: Pos2, modifiers: Modifiers) {
         self.time += 1.0;
@@ -875,12 +880,14 @@ fn selects_with_a_band() {
     h.pull(below, h.position("кот.jpg"), Modifiers::NONE);
     assert_eq!(h.chosen(0), ["кот.jpg", "Отчёт 2.txt", "отчёт 10.txt"]);
     assert!(h.shows("Выделено: 3 объекта, 198 КБ"), "{:?}", h.texts);
-    h.pull(h.position("Альбом"), h.position("кот.jpg"), Modifiers::NONE);
+    h.key(Key::Escape, Modifiers::NONE);
+    h.click_at(below, PointerButton::Primary, 1);
+    h.pull(h.blank("Альбом"), h.position("кот.jpg"), Modifiers::NONE);
     assert_eq!(h.chosen(0), ["Альбом", "Музыка сборник", "кот.jpg"]);
     // С Ctrl рамка дополняет, а уже выделенное снимает.
-    h.pull(h.position("кот.jpg"), h.position("отчёт 10.txt"), Modifiers::CTRL);
+    h.pull(below, h.position("кот.jpg"), Modifiers::CTRL);
     assert_eq!(h.chosen(0), ["Альбом", "Музыка сборник", "Отчёт 2.txt", "отчёт 10.txt"]);
-    h.pull(h.position("кот.jpg"), h.position("Отчёт 2.txt"), Modifiers::SHIFT);
+    h.pull(h.blank("кот.jpg"), h.position("Отчёт 2.txt"), Modifiers::SHIFT);
     assert_eq!(h.chosen(0).len(), 5);
     // Рамка по пустому месту снимает выделение, обычный щелчок и двойной работают как раньше.
     h.pull(below, below + Vec2::new(60.0, 40.0), Modifiers::NONE);
@@ -891,7 +898,7 @@ fn selects_with_a_band() {
     assert_eq!((h.app.opened.len(), h.path(0)), (1, left.as_path()));
     // Клавиши после рамки относятся к файлам, даже если до неё набирали поиск.
     h.write("о");
-    h.pull(h.position("кот.jpg"), h.position("отчёт 10.txt"), Modifiers::NONE);
+    h.pull(below, h.position("кот.jpg"), Modifiers::NONE);
     h.event(Event::Copy);
     assert_eq!(h.app.clipboard.as_ref().unwrap().0.len(), 3);
 }
@@ -902,7 +909,7 @@ fn band_scrolls_a_long_list() {
     (0..200).for_each(|i| folder.file(&format!("файл {i}.txt"), 1));
     let empty = Folder::new("band-empty");
     let mut h = Harness::new(&folder.0, &empty.0);
-    let from = h.position("файл 3.txt");
+    let from = h.blank("файл 3.txt");
     h.quiet(vec![Event::PointerMoved(from)]);
     h.button(from, true, Modifiers::NONE);
     let under = Pos2::new(from.x, SIZE.y + 60.0);
@@ -919,4 +926,87 @@ fn band_scrolls_a_long_list() {
     // Кнопка отпущена: движение мыши больше ничего не выделяет.
     h.quiet(vec![Event::PointerMoved(from + Vec2::new(0.0, 200.0))]);
     assert_eq!(h.chosen(0), first);
+}
+
+/// Держит файлы над этим местом, потом отпускает.
+fn hold(h: &mut Harness, over: crate::drag::Over) {
+    for dropped in [false, true] {
+        crate::drag::pretend(Some(crate::drag::Over { dropped, ..over.clone() }));
+        h.quiet(vec![]);
+        if !dropped {
+            h.quiet(vec![]);
+        }
+    }
+    h.settle();
+    crate::drag::pretend(None);
+}
+
+#[test]
+fn pulls_files_by_name() {
+    let (_folder, left, right) = sample("pull");
+    let mut h = Harness::new(&left, &right);
+    let away = h.position("Папка пуста");
+    // За имя невыделенного файла тянется он один.
+    h.pull(h.position("кот.jpg"), away, Modifiers::NONE);
+    assert_eq!(crate::drag::take_out(), [left.join("кот.jpg")]);
+    assert_eq!(h.chosen(0), ["кот.jpg"]);
+    // За любое место выделенной строки тянется всё выделенное.
+    h.click_with(h.position("Альбом"), PointerButton::Primary, 1, Modifiers::CTRL);
+    h.pull(h.blank("кот.jpg"), away, Modifiers::NONE);
+    assert_eq!(crate::drag::take_out(), [left.join("Альбом"), left.join("кот.jpg")]);
+    // С пустой части строки начинается рамка, а не перетаскивание.
+    h.pull(h.blank("Отчёт 2.txt"), h.blank("отчёт 10.txt"), Modifiers::NONE);
+    assert!(crate::drag::take_out().is_empty());
+    assert_eq!(h.chosen(0), ["Отчёт 2.txt", "отчёт 10.txt"]);
+    // Простой щелчок ничего не тянет.
+    h.click("кот.jpg");
+    assert!(crate::drag::take_out().is_empty());
+}
+
+#[test]
+fn drops_files_where_they_are_held() {
+    use crate::drag::{Over, pretend, tests::held};
+    let (folder, left, right) = sample("drop");
+    let mut h = Harness::new(&left, &right);
+    let empty = h.position("Папка пуста");
+    let cat = [left.join("кот.jpg")];
+
+    pretend(Some(held(&cat, empty)));
+    h.quiet(vec![]);
+    assert!(h.shows("Переместить в «справа»") && h.shows("кот.jpg"), "{:?}", h.texts);
+    pretend(Some(Over { ctrl: true, ..held(&cat, empty) }));
+    h.quiet(vec![]);
+    assert!(h.shows("Копировать в «справа»"), "{:?}", h.texts);
+    assert!(left.join("кот.jpg").exists() && !right.join("кот.jpg").exists(), "пока держат, ничего не меняется");
+
+    hold(&mut h, held(&cat, empty));
+    assert!(right.join("кот.jpg").exists() && !left.join("кот.jpg").exists(), "{:?}", h.texts);
+    assert_eq!((h.app.active, h.chosen(1)), (1, vec!["кот.jpg"]));
+    h.key(Key::Z, Modifiers::CTRL);
+    assert!(left.join("кот.jpg").exists() && !right.join("кот.jpg").exists());
+
+    // На папку в списке: файлы попадают в неё, а не в открытую.
+    let album = h.position("Альбом");
+    hold(&mut h, Over { ctrl: true, ..held(&cat, album) });
+    assert!(left.join("Альбом/кот.jpg").exists() && left.join("кот.jpg").exists());
+    // Туда же, где лежат, и папку в саму себя — нельзя.
+    for (path, at) in [(cat[0].clone(), h.position("отчёт 10.txt")), (left.join("Альбом"), album)] {
+        let over = held(&[path], at);
+        pretend(Some(over.clone()));
+        h.quiet(vec![]);
+        assert!(!h.texts.iter().any(|(t, _)| t.starts_with("Переместить в «")), "{:?}", h.texts);
+        hold(&mut h, over);
+    }
+    assert!(left.join("Альбом/Лето").exists() && left.join("кот.jpg").exists());
+
+    // В найденное бросить нельзя, но на найденную папку можно.
+    h.app.disk = Some(folder.0.clone());
+    h.app.active = 0;
+    h.key(Key::F, Modifiers::CTRL | Modifiers::SHIFT);
+    h.write("лето");
+    let summer = h.position("Лето");
+    hold(&mut h, held(&cat, summer + Vec2::new(0.0, 200.0)));
+    assert!(left.join("кот.jpg").exists());
+    hold(&mut h, held(&cat, summer));
+    assert!(left.join("Альбом/Лето/кот.jpg").exists() && !left.join("кот.jpg").exists());
 }
