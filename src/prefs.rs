@@ -19,6 +19,8 @@ pub struct Prefs {
     pub size: [f64; 2],
     pub two: bool,
     pub active: usize,
+    /// Громкость просмотра, от 0 до 1.
+    pub volume: f32,
     pub panes: [PanePrefs; 2],
 }
 
@@ -26,7 +28,7 @@ impl Default for Prefs {
     fn default() -> Self {
         let view = View { sort: SortBy::Name, descending: false, hidden: false };
         let pane = PanePrefs { view, tabs: Vec::new(), current: 0 };
-        Self { size: [1180.0, 720.0], two: true, active: 0, panes: [pane.clone(), pane] }
+        Self { size: [1180.0, 720.0], two: true, active: 0, volume: 0.5, panes: [pane.clone(), pane] }
     }
 }
 
@@ -60,6 +62,10 @@ fn parse(text: &str) -> Prefs {
             "width" => prefs.size[0] = side(0).unwrap_or(prefs.size[0]),
             "height" => prefs.size[1] = side(1).unwrap_or(prefs.size[1]),
             "two" => prefs.two = value.parse().unwrap_or(prefs.two),
+            "volume" => {
+                let volume = value.parse().ok().filter(|v| (0.0..=1.0).contains(v));
+                prefs.volume = volume.unwrap_or(prefs.volume);
+            }
             "active" => prefs.active = value.parse().ok().filter(|&n| n < 2).unwrap_or(0),
             _ => {
                 let Some((name, pane)) = key.split_once('.') else { continue };
@@ -93,8 +99,8 @@ fn parse(text: &str) -> Prefs {
 fn to_text(prefs: &Prefs) -> String {
     use std::fmt::Write;
     let mut text = format!(
-        "width={:.0}\nheight={:.0}\ntwo={}\nactive={}\n",
-        prefs.size[0], prefs.size[1], prefs.two, prefs.active
+        "width={:.0}\nheight={:.0}\ntwo={}\nactive={}\nvolume={:.2}\n",
+        prefs.size[0], prefs.size[1], prefs.two, prefs.active, prefs.volume
     );
     for (n, pane) in prefs.panes.iter().enumerate() {
         let sort = SORTS.iter().find(|(s, _)| *s == pane.view.sort).map_or("", |(_, name)| name);
@@ -124,7 +130,7 @@ mod tests {
             let view = View { sort, descending: true, hidden: true };
             let pane = PanePrefs { view, tabs: vec!["C:\\".into(), "D:\\а = б".into()], current: 1 };
             let panes = [pane, Prefs::default().panes[1].clone()];
-            let prefs = Prefs { size: [1000.0, 700.0], two: false, active: 1, panes };
+            let prefs = Prefs { size: [1000.0, 700.0], two: false, active: 1, volume: 0.25, panes };
             save(&file, &prefs).unwrap();
             assert_eq!(load(&file), prefs);
         }
@@ -132,7 +138,7 @@ mod tests {
 
     #[test]
     fn broken_file_gives_defaults() {
-        let broken = "width=-5\nheight=NaN\ntwo=2\nactive=7\nsort.0=?\ncurrent.0=9\ntab.5=C:\\\n\
+        let broken = "width=-5\nheight=NaN\ntwo=2\nactive=7\nvolume=2\nsort.0=?\ncurrent.0=9\ntab.5=C:\\\n\
                       tab.0=\ntab.1=не путь\ntab\n\0\u{1}=x";
         assert_eq!(parse(broken), Prefs::default());
     }

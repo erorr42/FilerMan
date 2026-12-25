@@ -64,6 +64,8 @@ pub struct Canvas {
     previous: Vec<ClippedPrimitive>,
     scale: f32,
     repaint_all: bool,
+    /// Картинки, которые сменились на месте: кадры видео и GIF.
+    replaced: Vec<TextureId>,
 }
 
 impl Canvas {
@@ -107,6 +109,11 @@ impl Canvas {
                         texture.pixels[to..to + w]
                             .copy_from_slice(&image.pixels()[row * w..(row + 1) * w]);
                     }
+                } else if let Some(texture) = self.textures.get_mut(id)
+                    && [texture.width, texture.height] == [w, h]
+                {
+                    texture.pixels.copy_from_slice(image.pixels());
+                    self.replaced.push(*id);
                 } else {
                     let pixels = image.pixels().to_vec();
                     self.textures.insert(*id, Texture { width: w, height: h, pixels });
@@ -128,8 +135,13 @@ impl Canvas {
         let dirty = if self.repaint_all || self.scale != scale {
             screen
         } else {
-            difference(&self.previous, &primitives, scale).intersect(screen)
+            let replaced = primitives.iter().filter(|p| {
+                matches!(&p.primitive, Primitive::Mesh(mesh) if self.replaced.contains(&mesh.texture_id))
+            });
+            let changed = difference(&self.previous, &primitives, scale);
+            replaced.fold(changed, |area, p| area.union(bounds(p, scale))).intersect(screen)
         };
+        self.replaced.clear();
         self.repaint_all = false;
         self.scale = scale;
         if !dirty.is_empty() {
@@ -300,7 +312,20 @@ fn draw_quad(target: &mut Target<'_>, q: &Quad, texture: &Texture) {
         let v = q.min.uv.y * h + (y as f32 + 0.5 - min.y) * dv;
         let line = (v as usize).min(texture.height - 1) * texture.width;
         let line = &texture.pixels[line..line + texture.width];
-        for (i, pixel) in target.span(y, area.x0, area.x1).iter_mut().enumerate() {
+        let span = target.span(y, area.x0, area.x1);
+        let first = u0 as usize;
+        if color == Color32::WHITE && (du - 1.0).abs() < 1e-4 && first + span.len() <= line.len() {
+            // Картинка точка в точку: так рисуются фотографии и кадры видео.
+            for (pixel, t) in span.iter_mut().zip(&line[first..]) {
+                if t.a() == 255 {
+                    *pixel = pack(*t);
+                } else {
+                    blend(pixel, *t);
+                }
+            }
+            continue;
+        }
+        for (i, pixel) in span.iter_mut().enumerate() {
             let t = line[((u0 + i as f32 * du) as usize).min(line.len() - 1)];
             if t != Color32::TRANSPARENT {
                 blend(pixel, modulate(color, t));
@@ -515,6 +540,35 @@ mod tests {
         let mut full = canvas(30, 10);
         full.paint(second, 1.0);
         assert_eq!(c.pixels, full.pixels);
+    }
+
+    #[test]
+    fn new_picture_repaints_only_its_place() {
+        use egui::epaint::{ImageDelta, textures::TextureOptions};
+        let mut c = canvas(30, 10);
+        let id = TextureId::Managed(7);
+        let image = |color| {
+            let image = egui::ColorImage::filled([4, 4], color);
+            let mut delta = TexturesDelta::default();
+            delta.push(id, ImageDelta::full(image, TextureOptions::NEAREST));
+            delta
+        };
+        let mut picture = Mesh::with_texture(id);
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        picture.add_rect_with_uv(Rect::from_min_size(Pos2::new(3.0, 2.0), Vec2::splat(4.0)), uv, Color32::WHITE);
+        let clip_rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+        let frame = vec![ClippedPrimitive { clip_rect, primitive: Primitive::Mesh(picture) }];
+        for (color, expected) in [
+            (Color32::RED, Area { x0: 0, y0: 0, x1: 30, y1: 10 }),
+            (Color32::BLUE, Area { x0: 3, y0: 2, x1: 7, y1: 6 }),
+        ] {
+            let mut delta = image(color);
+            c.update_textures(&delta);
+            delta.clear();
+            assert_eq!(c.paint(frame.clone(), 1.0), expected);
+            assert_eq!(c.pixels.iter().filter(|p| **p == pack(color)).count(), 16);
+        }
+        assert!(c.paint(frame, 1.0).is_empty());
     }
 
     #[test]

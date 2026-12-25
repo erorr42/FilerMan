@@ -24,7 +24,7 @@ use crate::pane::{Pane, Tab, name_of};
 use crate::places::{self, Drives, Place};
 use crate::prefs::Prefs;
 use crate::search::{self, Renew, Searcher};
-use crate::preview::{About, Ask, File, Preview};
+use crate::preview::{About, Ask, File, Preview, Turn};
 use crate::sizes::Sizes;
 use crate::{shell, shortcut, version};
 
@@ -62,6 +62,11 @@ pub mod glyph {
     pub const OPEN: &str = "\u{E8A7}";
     pub const PAGE: &str = "\u{E7C3}";
     pub const WARNING: &str = "\u{E7BA}";
+    pub const PLAY: &str = "\u{E768}";
+    pub const PAUSE: &str = "\u{E769}";
+    pub const SOUND: &str = "\u{E767}";
+    pub const MUTE: &str = "\u{E74F}";
+    pub const MUSIC: &str = "\u{E8D6}";
 }
 /// Сколько последних действий можно отменить.
 const HISTORY: usize = 50;
@@ -184,6 +189,7 @@ pub struct App {
     landing: Option<Landing>,
     /// Просмотр открыт и следует за выделением.
     pub preview: Option<Preview>,
+    volume: f32,
     errors: (Sender<String>, Receiver<String>),
     actions: Vec<Action>,
     now: u64,
@@ -238,6 +244,7 @@ impl App {
             over: None,
             landing: None,
             preview: None,
+            volume: prefs.volume,
             errors: channel(),
             actions: Vec::new(),
             now: format::now(),
@@ -259,7 +266,7 @@ impl App {
 
     pub fn prefs(&self, size: [f64; 2]) -> Prefs {
         let panes = [self.panes[0].prefs(), self.panes[1].prefs()];
-        Prefs { size, two: self.two, active: self.active, panes }
+        Prefs { size, two: self.two, active: self.active, volume: self.volume, panes }
     }
 
     fn pane(&mut self) -> &mut Pane {
@@ -513,7 +520,7 @@ impl App {
             }
             Action::Look => {
                 if self.pane().tab().selected().is_some() {
-                    self.preview = Some(Preview::start(ctx.clone()));
+                    self.preview = Some(Preview::start(ctx.clone(), self.volume));
                 }
             }
             Action::Undo => self.undo(ctx),
@@ -972,6 +979,22 @@ impl App {
         if space(ctx) || pressed(Key::Escape) {
             self.preview = None;
         }
+        if let Some(preview) = self.preview.as_mut().filter(|preview| preview.plays()) {
+            let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
+            // Сначала сочетания с Shift: иначе стрелка сработала бы как обычная.
+            for (modifiers, key, turn) in [
+                (shift, Key::ArrowLeft, Turn::Move(-5.0)),
+                (shift, Key::ArrowRight, Turn::Move(5.0)),
+                (shift, Key::ArrowUp, Turn::Louder(0.05)),
+                (shift, Key::ArrowDown, Turn::Louder(-0.05)),
+                (none, Key::P, Turn::Pause),
+                (none, Key::M, Turn::Mute),
+            ] {
+                for _ in 0..ctx.input_mut(|i| i.count_and_consume_key(modifiers, key)) {
+                    preview.turn(turn);
+                }
+            }
+        }
         for (key, ask) in [
             (Key::ArrowUp, Ask::Previous),
             (Key::ArrowLeft, Ask::Previous),
@@ -1036,6 +1059,7 @@ impl App {
         let place = (at, tab.listing.shown.len());
         let about = About { name: entry.text.to_string(), details, place };
         let ask = preview.ui(ctx, rect, file, &about);
+        self.volume = preview.volume;
         self.preview = Some(preview);
         if let Some(ask) = ask {
             self.answer(ask);

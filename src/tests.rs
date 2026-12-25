@@ -615,6 +615,60 @@ fn space_shows_the_file() {
 }
 
 #[test]
+fn space_plays_music_and_video() {
+    let (_folder, left, right) = sample("media");
+    std::fs::write(left.join("а.wav"), crate::player::tests::wav(60)).unwrap();
+    std::fs::write(left.join("б.avi"), crate::player::tests::avi(64, 32, 100)).unwrap();
+    std::fs::write(left.join("в.mp3"), "не музыка").unwrap();
+    std::fs::write(left.join("г.ts"), "let a = 1;").unwrap();
+    let frame = ([0, 0, 4, 2], 0, 1, 2);
+    std::fs::write(left.join("д.gif"), crate::gif::tests::sample(&[frame, ([0, 0, 1, 1], 1, 1, 2)])).unwrap();
+    let mut h = Harness::new(&left, &right);
+    let state = |h: &Harness| h.app.preview.as_ref().unwrap().media().unwrap();
+    h.click("а.wav");
+    h.key(Key::Space, Modifiers::NONE);
+    assert!(state(&h).playing && !state(&h).video, "{:?}", state(&h));
+    assert!(h.shows("1:00") && h.texts.iter().any(|(t, _)| t.ends_with(" · 1:00")), "{:?}", h.texts);
+    h.key(Key::P, Modifiers::NONE);
+    h.wait("пауза", |h| !state(h).playing);
+    let before = state(&h).time;
+    h.key(Key::ArrowRight, Modifiers::SHIFT);
+    assert!((state(&h).time - before - 5.0).abs() < 0.3, "{before} {:?}", state(&h));
+    assert_eq!(h.selected(0), Some("а.wav"), "Shift со стрелкой не листает");
+    // Щелчок по середине полосы.
+    h.wait("время на экране", |h| h.shows("0:05"));
+    let (from, to) = (h.position("0:05"), h.position("1:00"));
+    h.click_at(from.lerp(to, 0.5), PointerButton::Primary, 1);
+    assert!((state(&h).time - 30.0).abs() < 3.0, "{:?}", state(&h));
+    // Громкость запоминается, но не звук, выключенный на время.
+    h.key(Key::ArrowUp, Modifiers::SHIFT);
+    h.key(Key::M, Modifiers::NONE);
+    assert!((h.app.prefs([800.0, 600.0]).volume - 0.55).abs() < 0.001);
+
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(h.selected(0), Some("б.avi"));
+    h.wait("видео", |h| state(h).video && state(h).playing);
+    assert!(h.texts.iter().any(|(t, _)| t.ends_with(" · 64×32 · 0:10")), "{:?}", h.texts);
+    // Щелчок по кадру ставит паузу, но просмотр не закрывает.
+    h.click_at(Pos2::new(SIZE.x / 2.0, SIZE.y / 2.0), PointerButton::Primary, 1);
+    h.wait("пауза по щелчку", |h| !state(h).playing);
+
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    assert!(h.texts.iter().any(|(t, _)| t.starts_with("Не получается воспроизвести")), "{:?}", h.texts);
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    assert!(h.shows("let a = 1;"), "программа с именем .ts — не видео: {:?}", h.texts);
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    assert!(h.texts.iter().any(|(t, _)| t.ends_with(" · 4×2")), "{:?}", h.texts);
+    h.quiet(vec![]);
+    // Играющий файл можно удалить прямо из просмотра.
+    (0..4).for_each(|_| h.key(Key::ArrowLeft, Modifiers::NONE));
+    assert_eq!(h.selected(0), Some("а.wav"));
+    h.wait("играет", |h| state(h).playing);
+    h.key(Key::Delete, Modifiers::NONE);
+    assert!(!left.join("а.wav").exists());
+}
+
+#[test]
 fn shows_folder_sizes() {
     let (folder, left, right) = sample("folder-sizes");
     folder.file("слева/Альбом/Лето/море.jpg", 500 << 10);
