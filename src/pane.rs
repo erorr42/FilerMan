@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::folder::{Entry, Listing, SortBy, View};
+use crate::folder::{Entry, Listing, SortBy, View, long};
 use crate::prefs::PanePrefs;
 use crate::search::Renew;
 
@@ -52,7 +52,7 @@ impl Tab {
     fn new(id: u64, path: PathBuf) -> Self {
         Self {
             id,
-            path,
+            path: long(&path),
             listing: Listing::default(),
             filter: String::new(),
             disk: None,
@@ -378,6 +378,7 @@ impl Pane {
     }
 
     pub fn go(&mut self, ctx: &egui::Context, path: PathBuf, select: Option<OsString>) {
+        let path = long(&path);
         let tab = self.tab_mut();
         if path != tab.path || tab.disk.is_some() {
             let left = tab.visit();

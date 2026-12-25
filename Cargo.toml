@@ -64,6 +64,9 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Media_Audio"] }
+
 [profile.release]
 opt-level = 3
 lto = "fat"

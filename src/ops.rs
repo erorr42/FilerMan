@@ -26,6 +26,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows_core::{HRESULT, HSTRING, PCWSTR, Ref, implement};
 
+use crate::folder::long;
+
 /// Пользователь сам прервал операцию.
 const CANCELLED: [HRESULT; 3] = [HRESULT(0x8007_04C7_u32 as i32), HRESULT(0x8027_0000_u32 as i32),
     HRESULT(0x8027_0001_u32 as i32)];
@@ -252,6 +254,7 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
         let gone = !exists(&request.from);
         match done {
             Some(Some(now)) if exists(&now) => {
+                let now = as_asked(now, &request);
                 let target = request.to.as_ref().map(|(to, name)| to.join(name));
                 if busy && target.is_some_and(|target| lower(&target) == lower(&now)) {
                     outcome.replaced += 1;
@@ -471,6 +474,15 @@ fn path_of(item: &IShellItem) -> Option<PathBuf> {
     }
 }
 
+/// Windows отдаёт полные имена, даже если папку назвали коротко (`RUNNER~1`). Без этого заменённое
+/// выглядело бы новым, и отмена отправила бы в корзину то, что лежало здесь раньше.
+fn as_asked(now: PathBuf, request: &Request) -> PathBuf {
+    match (&request.to, now.parent(), now.file_name()) {
+        (Some((to, _)), Some(parent), Some(name)) if lower(&long(to)) == lower(&long(parent)) => to.join(name),
+        _ => now,
+    }
+}
+
 /// Сам путь, без перехода по ссылкам.
 fn exists(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
@@ -611,6 +623,21 @@ pub mod tests {
         assert_eq!((done.steps.len(), done.replaced), (0, 2), "{done:?}");
         assert_eq!(read(&b.join("альбом").join("своё.txt")), "своё");
         assert_eq!(read(&b.join("альбом").join("лето.txt")), "лето");
+    }
+
+    /// То же, если папка названа коротко. Где короткие имена выключены, путь останется прежним.
+    #[test]
+    fn undo_knows_short_names() {
+        let (_folder, a, b) = sample("short name");
+        std::fs::create_dir(b.join("альбом")).unwrap();
+        let short = crate::folder::tests::short(&b);
+        assert_eq!(long(&short), b);
+        let done = go(Work::Copy(vec![a.join("альбом"), a.join("кот.txt")], short.clone()));
+        assert_eq!((done.replaced, done.steps.len()), (1, 1), "{done:?}");
+        assert_eq!(done.steps[0].now, short.join("кот.txt"));
+        let back = undo(&done);
+        assert!(b.join("альбом").join("лето.txt").exists() && !b.join("кот.txt").exists(), "{back:?}");
+        clean_bin(&back);
     }
 
     #[test]

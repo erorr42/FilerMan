@@ -676,6 +676,15 @@ fn shows_thumbnails_in_tiles() {
 }
 
 #[test]
+fn opens_short_names_as_full() {
+    let (_folder, left, right) = sample("full names");
+    let mut h = Harness::new(&crate::folder::tests::short(&left), &right);
+    assert_eq!(h.path(0), left);
+    h.app.panes[0].go(&h.ctx, crate::folder::tests::short(&right), None);
+    assert_eq!(h.path(0), right);
+}
+
+#[test]
 fn makes_a_folder_and_names_it() {
     let (_folder, left, right) = sample("new-ui");
     let mut h = Harness::new(&left, &right);
@@ -846,14 +855,14 @@ fn space_shows_the_file() {
 }
 
 #[test]
-fn space_plays_music_and_video() {
-    let (_folder, left, right) = sample("media");
+fn space_plays_music() {
+    // SAFETY: вызов без условий.
+    if unsafe { windows_sys::Win32::Media::Audio::waveOutGetNumDevs() } == 0 {
+        // Без звукового устройства, как на серверах GitHub, Windows музыку не играет.
+        return println!("нет звукового устройства, проверка пропущена");
+    }
+    let (_folder, left, right) = sample("music");
     std::fs::write(left.join("а.wav"), crate::player::tests::wav(60)).unwrap();
-    std::fs::write(left.join("б.avi"), crate::player::tests::avi(64, 32, 100)).unwrap();
-    std::fs::write(left.join("в.mp3"), "не музыка").unwrap();
-    std::fs::write(left.join("г.ts"), "let a = 1;").unwrap();
-    let frame = ([0, 0, 4, 2], 0, 1, 2);
-    std::fs::write(left.join("д.gif"), crate::gif::tests::sample(&[frame, ([0, 0, 1, 1], 1, 1, 2)])).unwrap();
     let mut h = Harness::new(&left, &right);
     let state = |h: &Harness| h.app.preview.as_ref().unwrap().media().unwrap();
     h.click("а.wav");
@@ -875,9 +884,25 @@ fn space_plays_music_and_video() {
     h.key(Key::ArrowUp, Modifiers::SHIFT);
     h.key(Key::M, Modifiers::NONE);
     assert!((h.app.prefs([800.0, 600.0]).volume - 0.55).abs() < 0.001);
+    // Играющий файл можно удалить прямо из просмотра.
+    h.key(Key::P, Modifiers::NONE);
+    h.wait("играет", |h| state(h).playing);
+    h.key(Key::Delete, Modifiers::NONE);
+    assert!(!left.join("а.wav").exists());
+}
 
-    h.key(Key::ArrowRight, Modifiers::NONE);
-    assert_eq!(h.selected(0), Some("б.avi"));
+#[test]
+fn space_plays_video() {
+    let (_folder, left, right) = sample("media");
+    std::fs::write(left.join("б.avi"), crate::player::tests::avi(64, 32, 100)).unwrap();
+    std::fs::write(left.join("в.mp3"), "не музыка").unwrap();
+    std::fs::write(left.join("г.ts"), "let a = 1;").unwrap();
+    let frame = ([0, 0, 4, 2], 0, 1, 2);
+    std::fs::write(left.join("д.gif"), crate::gif::tests::sample(&[frame, ([0, 0, 1, 1], 1, 1, 2)])).unwrap();
+    let mut h = Harness::new(&left, &right);
+    let state = |h: &Harness| h.app.preview.as_ref().unwrap().media().unwrap();
+    h.click("б.avi");
+    h.key(Key::Space, Modifiers::NONE);
     h.wait("видео", |h| state(h).video && state(h).playing);
     assert!(h.texts.iter().any(|(t, _)| t.ends_with(" · 64×32 · 0:10")), "{:?}", h.texts);
     // Щелчок по кадру ставит паузу, но просмотр не закрывает.
@@ -892,11 +917,11 @@ fn space_plays_music_and_video() {
     assert!(h.texts.iter().any(|(t, _)| t.ends_with(" · 4×2")), "{:?}", h.texts);
     h.quiet(vec![]);
     // Играющий файл можно удалить прямо из просмотра.
-    (0..4).for_each(|_| h.key(Key::ArrowLeft, Modifiers::NONE));
-    assert_eq!(h.selected(0), Some("а.wav"));
+    (0..3).for_each(|_| h.key(Key::ArrowLeft, Modifiers::NONE));
+    assert_eq!(h.selected(0), Some("б.avi"));
     h.wait("играет", |h| state(h).playing);
     h.key(Key::Delete, Modifiers::NONE);
-    assert!(!left.join("а.wav").exists());
+    assert!(!left.join("б.avi").exists());
 }
 
 #[test]
@@ -1111,7 +1136,7 @@ fn works_with_found_files() {
     h.write("кот");
     let sea = left.join("Альбом/Лето").join("кот на море.jpg");
     h.double_click("кот на море.jpg");
-    assert_eq!(h.app.opened, [sea.clone()]);
+    assert_eq!(h.app.opened, [sea.as_path()]);
 
     // Переименование: в поле только имя, файл остаётся в своей папке.
     h.key(Key::F2, Modifiers::NONE);

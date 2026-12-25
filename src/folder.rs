@@ -1,6 +1,7 @@
 //! Содержимое папки: читается в фоне и появляется по мере чтения. Только чтение.
 
 use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -15,6 +16,7 @@ use windows_sys::Win32::Globalization::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_SYSTEM,
+    GetLongPathNameW,
 };
 
 use crate::search::{self, Index};
@@ -376,10 +378,29 @@ fn stamp(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|m| m.last_write_time())
 }
 
+/// Полные имена вместо коротких вроде `RUNNER~1`: Windows отвечает полными, и пути должны совпадать.
+pub fn long(path: &Path) -> PathBuf {
+    if !path.to_string_lossy().contains('~') {
+        return path.to_owned();
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut text = vec![0u16; 1024];
+    loop {
+        // SAFETY: строка с нулём на конце, длина буфера верная.
+        let length = unsafe { GetLongPathNameW(wide.as_ptr(), text.as_mut_ptr(), text.len() as u32) } as usize;
+        match length {
+            0 => return path.to_owned(),
+            _ if length < text.len() => return OsString::from_wide(&text[..length]).into(),
+            _ => text.resize(length + 1, 0),
+        }
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
     use std::cmp::Ordering::{Equal, Less};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
     use windows_sys::Win32::UI::Shell::StrCmpLogicalW;
 
     /// Временная папка теста, удаляется вместе с содержимым.
@@ -390,7 +411,7 @@ pub mod tests {
             let id = std::process::id();
             let path = std::env::temp_dir().join(format!("filer-test-{name}-{id}"));
             std::fs::create_dir_all(&path).unwrap();
-            Self(path)
+            Self(long(&path))
         }
 
         pub fn file(&self, name: &str, size: usize) {
@@ -402,6 +423,15 @@ pub mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    pub fn short(path: &Path) -> PathBuf {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut text = [0u16; 1024];
+        // SAFETY: строка с нулём на конце, длина буфера верная.
+        let length = unsafe { GetShortPathNameW(wide.as_ptr(), text.as_mut_ptr(), text.len() as u32) } as usize;
+        assert!(length > 0 && length < text.len());
+        OsString::from_wide(&text[..length]).into()
     }
 
     pub const VIEW: View = View { sort: SortBy::Name, descending: false, hidden: false, tiles: false };
