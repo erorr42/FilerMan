@@ -3,6 +3,8 @@ name = "filer"
 version = "0.1.0"
 edition = "2024"
 description = "Быстрый проводник для Windows 10 и 11"
+license = "MIT"
+readme = "README.md"
 publish = false
 
 [dependencies]

@@ -210,6 +210,12 @@ impl App {
         }
     }
 
+    /// Выдуманные диски для картинок в описании.
+    #[cfg(test)]
+    pub fn pretend_drives(&mut self, drives: Vec<places::Drive>) {
+        self.drives.list = drives;
+    }
+
     pub fn prefs(&self, size: [f64; 2]) -> Prefs {
         let panes = [self.panes[0].prefs(), self.panes[1].prefs()];
         Prefs { size, two: self.two, active: self.active, panes }

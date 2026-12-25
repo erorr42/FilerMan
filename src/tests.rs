@@ -645,15 +645,21 @@ fn shows_folder_sizes() {
     assert!(h.shows("1,5 МБ"), "{:?}", h.texts);
 }
 
-/// Кадр в картинку: `cargo test --release -- --ignored picture`, папка в FILER_SHOT.
+/// Картинки для описания: `cargo test -- --ignored tests::picture`. В FILER_SHOT папка,
+/// где лежат «Отпуск» с файлом «Закат.jpg» и «Проекты».
 #[test]
 #[ignore = "рисует картинки, а не проверяет"]
 fn picture() {
     let out = std::path::absolute(std::env::var("FILER_SHOT").unwrap()).unwrap();
     let (left, right) = (out.join("Отпуск"), out.join("Проекты"));
-    let look = [(egui::Theme::Dark, "dark", "Закат.jpg", false), (egui::Theme::Light, "light", "Закат.jpg", false),
-        (egui::Theme::Dark, "photo", "Закат.jpg", true), (egui::Theme::Light, "text", "Список вещей.txt", true)];
-    for (theme, name, file, open) in look {
+    let drive = |letter: &str, free: u64, total: u64| crate::places::Drive {
+        root: format!("{letter}:\\").into(),
+        title: format!("Диск {letter}"),
+        space: Some((free << 30, total << 30)),
+    };
+    let drives = [drive("C", 212, 476), drive("P", 640, 931)];
+    let (dark, light) = (egui::Theme::Dark, egui::Theme::Light);
+    for (theme, name, open) in [(dark, "dark", false), (light, "light", false), (dark, "preview", true)] {
         let mut h = Harness::fresh(&left, &right);
         crate::use_windows_font(&h.ctx);
         h.ctx.set_theme(theme);
@@ -662,7 +668,7 @@ fn picture() {
         let mut events = vec![];
         for i in 0..100 {
             if i == 50 {
-                let pos = h.position(file);
+                let pos = h.position("Закат.jpg");
                 events.push(Event::PointerMoved(pos));
                 for pressed in [true, false] {
                     let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
@@ -673,6 +679,7 @@ fn picture() {
                 let (key, modifiers) = (Key::Space, Modifiers::NONE);
                 events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
             }
+            h.app.pretend_drives(drives.to_vec());
             let mut output = h.frame(std::mem::take(&mut events));
             canvas.update_textures(&output.textures_delta);
             let shapes = h.ctx.tessellate(output.shapes, output.pixels_per_point);
