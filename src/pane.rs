@@ -181,6 +181,22 @@ impl Tab {
         self.anchor = anchor.or_else(|| self.selected_name());
     }
 
+    /// Рамка: выделяет строки `rows`. `before` было выделено раньше: с Ctrl (`flip`) рамка
+    /// меняет выделение на обратное, иначе добавляет к нему.
+    pub fn mark_rows(&mut self, rows: std::ops::Range<usize>, end: usize, before: &HashSet<OsString>, flip: bool) {
+        let mut marks = before.clone();
+        for name in rows.clone().filter_map(|row| self.entry(row)).map(|e| e.name.clone()) {
+            if !marks.remove(&name) || !flip {
+                marks.insert(name);
+            }
+        }
+        self.want = None;
+        self.want_marks.clear();
+        self.cursor = if rows.is_empty() || marks.is_empty() { None } else { Some(end.clamp(rows.start, rows.end - 1)) };
+        self.anchor = self.selected_name();
+        self.marks = marks;
+    }
+
     /// Ctrl: добавляет строку к выделенным или убирает её.
     pub fn toggle(&mut self, row: usize) {
         if self.marks.is_empty() {

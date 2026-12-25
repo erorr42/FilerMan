@@ -1,5 +1,6 @@
 //! Окно: верхняя строка, места и диски слева, одна или две панели с вкладками.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -96,6 +97,18 @@ enum Action {
     Look,
 }
 
+/// Рамка, которой выделяют файлы с зажатой левой кнопкой.
+struct Band {
+    pane: usize,
+    tab: u64,
+    /// Где её начали: от начала списка, чтобы прокрутка не сдвигала.
+    from: Vec2,
+    before: HashSet<OsString>,
+    flip: bool,
+    /// Какие строки уже выделены.
+    rows: Option<(usize, usize)>,
+}
+
 /// Имя, которое сейчас правят прямо в списке.
 struct Rename {
     pane: usize,
@@ -156,6 +169,7 @@ pub struct App {
     /// Что можно отменить, последнее в конце.
     history: Vec<(String, Vec<Step>)>,
     rename: Option<Rename>,
+    band: Option<Band>,
     /// Просмотр открыт и следует за выделением.
     pub preview: Option<Preview>,
     errors: (Sender<String>, Receiver<String>),
@@ -208,6 +222,7 @@ impl App {
             finished: channel(),
             history: Vec::new(),
             rename: None,
+            band: None,
             preview: None,
             errors: channel(),
             actions: Vec::new(),
@@ -906,6 +921,7 @@ impl App {
         if pressed(none, Key::Escape) {
             self.pane().clear_filter();
             self.pane().tab_mut().marks.clear();
+            self.band = None;
             self.message = None;
         }
         if pressed(none, Key::Enter) {
@@ -1399,7 +1415,8 @@ impl App {
         }
         let offer = tab.disk.is_none() && !tab.filter.is_empty() && count == 0 && !tab.listing.is_reading();
         // Под строками: щелчок по пустому месту снимает выделение.
-        let empty = ui.interact(rect, ui.scope_id().with("empty"), Sense::click());
+        let empty = ui.interact(rect, ui.scope_id().with("empty"), row_sense(ui));
+        let mut pulled = empty.drag_started_by(PointerButton::Primary);
         if empty.clicked() {
             self.panes[n].tab_mut().unselect();
         }
@@ -1445,26 +1462,90 @@ impl App {
             area = area.vertical_scroll_offset(to);
         } else if tab.to_top {
             area = area.vertical_scroll_offset(0.0);
+        } else if let Some(shift) = self.band_scroll(ui, rect, n) {
+            area = area.vertical_scroll_offset((offset + shift).max(0.0));
         }
         let shown = tab.listing.shown.iter().map(|&i| tab.listing.entries[i as usize].size);
         let largest = shown.max().unwrap_or(0);
         let output = area.show_rows(ui, ROW, count, |ui, rows| {
             for row in rows {
-                self.row_ui(ui, n, row, largest);
+                pulled |= self.row_ui(ui, n, row, largest);
             }
         });
-        ui.data_mut(|d| d.insert_temp(id, output.state.clamped_offset().y));
+        let offset = output.state.clamped_offset().y;
+        ui.data_mut(|d| d.insert_temp(id, offset));
+        if pulled {
+            self.begin_band(ui, rect, n, offset);
+        }
+        self.band_ui(ui, rect, n, offset);
         let tab = self.panes[n].tab_mut();
         // Пока папка читается, выделяемый файл может ещё не найтись.
         tab.reveal = false;
         tab.to_top = false;
     }
 
-    fn row_ui(&mut self, ui: &mut Ui, n: usize, row: usize, largest: u64) {
-        let width = ui.available_width();
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW), Sense::click());
+    /// Рамка дошла до края списка: на сколько его прокрутить в этом кадре.
+    fn band_scroll(&self, ui: &Ui, rect: Rect, n: usize) -> Option<f32> {
+        self.band.as_ref().filter(|band| band.pane == n)?;
+        let y = ui.input(|i| i.pointer.latest_pos())?.y;
+        let past = if y < rect.top() { y - rect.top() } else { (y - rect.bottom()).max(0.0) };
+        if past == 0.0 {
+            return None;
+        }
+        ui.ctx().request_repaint();
+        // Чем дальше мышь от края, тем быстрее.
+        let speed = (past * 12.0).clamp(-3000.0, 3000.0);
+        Some(speed * ui.input(|i| i.stable_dt).min(0.05))
+    }
+
+    fn begin_band(&mut self, ui: &Ui, rect: Rect, n: usize, offset: f32) {
+        let Some(at) = ui.input(|i| i.pointer.press_origin()) else { return };
+        self.leave_omni(ui.ctx());
+        self.active = n;
+        let modifiers = ui.input(|i| i.modifiers);
         let tab = self.panes[n].tab();
-        let Some(entry) = tab.entry(row) else { return };
+        let before = match modifiers.ctrl || modifiers.shift {
+            true => tab.selection().iter().map(|e| e.name.clone()).collect(),
+            false => HashSet::new(),
+        };
+        let from = at - rect.min + Vec2::new(0.0, offset);
+        self.band = Some(Band { pane: n, tab: tab.id, from, before, flip: modifiers.ctrl, rows: None });
+    }
+
+    fn band_ui(&mut self, ui: &Ui, rect: Rect, n: usize, offset: f32) {
+        let Some(band) = self.band.as_mut().filter(|band| band.pane == n) else { return };
+        let tab = self.panes[n].tab_mut();
+        let (at, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+        if let Some(at) = at.filter(|_| band.tab == tab.id) {
+            let count = tab.listing.shown.len();
+            let to = at.clamp(rect.min, rect.max) - rect.min + Vec2::new(0.0, offset);
+            let row = |y: f32| (y.max(0.0) / ROW) as usize;
+            let rows = (row(band.from.y.min(to.y)).min(count), (row(band.from.y.max(to.y)) + 1).min(count));
+            if band.rows != Some(rows) {
+                band.rows = Some(rows);
+                tab.mark_rows(rows.0..rows.1, row(to.y), &band.before, band.flip);
+                // Подсветка строк уже нарисована по-старому.
+                ui.ctx().request_repaint();
+            }
+            let place = |at: Vec2| rect.min + at - Vec2::new(0.0, offset);
+            let frame = Rect::from_two_pos(place(band.from), place(to));
+            let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+            let line = Stroke::new(1.0, ACCENT.gamma_multiply(0.8));
+            painter.rect(frame, 2.0, ACCENT.gamma_multiply(0.12), line, StrokeKind::Inside);
+        }
+        if !down || band.tab != tab.id {
+            self.band = None;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Возвращает `true`, если от этой строки потянули рамку.
+    fn row_ui(&mut self, ui: &mut Ui, n: usize, row: usize, largest: u64) -> bool {
+        let width = ui.available_width();
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW), row_sense(ui));
+        let pulled = response.drag_started_by(PointerButton::Primary);
+        let tab = self.panes[n].tab();
+        let Some(entry) = tab.entry(row) else { return pulled };
         let visuals = ui.visuals();
         let selected = tab.is_selected(row);
         let fill = match (selected, response.hovered()) {
@@ -1565,6 +1646,7 @@ impl App {
             let field = Rect::from_x_y_ranges(columns.name.0 - 5.0..=columns.name.1, rect.shrink(1.0).y_range());
             self.rename_ui(ui, field);
         }
+        pulled
     }
 
     fn rename_ui(&mut self, ui: &mut Ui, rect: Rect) {
@@ -1703,6 +1785,11 @@ fn space(ctx: &egui::Context) -> bool {
         });
         pressed
     })
+}
+
+/// Мышью по списку тянут рамку, а пальцем его прокручивают.
+fn row_sense(ui: &Ui) -> Sense {
+    if ui.input(|i| i.any_touches()) { Sense::click() } else { Sense::click_and_drag() }
 }
 
 /// Подложка выбранного или того, что под мышью: заметна и в светлой, и в тёмной теме.

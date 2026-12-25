@@ -845,3 +845,78 @@ fn works_with_found_files() {
     h.click("Открыть папку с этим файлом");
     assert_eq!((h.path(0), h.selected(0)), (folder.0.join("справа").as_path(), Some("Котёл.txt")));
 }
+
+impl Harness {
+    fn button(&mut self, pos: Pos2, pressed: bool, modifiers: Modifiers) {
+        let button = PointerButton::Primary;
+        self.quiet(vec![Event::PointerButton { pos, button, pressed, modifiers }]);
+    }
+
+    /// Ведёт мышь с зажатой левой кнопкой и отпускает её.
+    fn pull(&mut self, from: Pos2, to: Pos2, modifiers: Modifiers) {
+        self.time += 1.0;
+        self.quiet(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(from)]);
+        self.button(from, true, modifiers);
+        for step in 1..=5 {
+            self.quiet(vec![Event::PointerMoved(from.lerp(to, step as f32 / 5.0))]);
+        }
+        self.button(to, false, modifiers);
+        self.quiet(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        self.settle();
+    }
+}
+
+#[test]
+fn selects_with_a_band() {
+    let (_folder, left, right) = sample("band");
+    let mut h = Harness::new(&left, &right);
+    let below = h.position("отчёт 10.txt") + Vec2::new(0.0, 120.0);
+    // С пустого места вверх и прямо со строки вниз.
+    h.pull(below, h.position("кот.jpg"), Modifiers::NONE);
+    assert_eq!(h.chosen(0), ["кот.jpg", "Отчёт 2.txt", "отчёт 10.txt"]);
+    assert!(h.shows("Выделено: 3 объекта, 198 КБ"), "{:?}", h.texts);
+    h.pull(h.position("Альбом"), h.position("кот.jpg"), Modifiers::NONE);
+    assert_eq!(h.chosen(0), ["Альбом", "Музыка сборник", "кот.jpg"]);
+    // С Ctrl рамка дополняет, а уже выделенное снимает.
+    h.pull(h.position("кот.jpg"), h.position("отчёт 10.txt"), Modifiers::CTRL);
+    assert_eq!(h.chosen(0), ["Альбом", "Музыка сборник", "Отчёт 2.txt", "отчёт 10.txt"]);
+    h.pull(h.position("кот.jpg"), h.position("Отчёт 2.txt"), Modifiers::SHIFT);
+    assert_eq!(h.chosen(0).len(), 5);
+    // Рамка по пустому месту снимает выделение, обычный щелчок и двойной работают как раньше.
+    h.pull(below, below + Vec2::new(60.0, 40.0), Modifiers::NONE);
+    assert!(h.chosen(0).is_empty());
+    h.click("кот.jpg");
+    assert_eq!(h.chosen(0), ["кот.jpg"]);
+    h.double_click("кот.jpg");
+    assert_eq!((h.app.opened.len(), h.path(0)), (1, left.as_path()));
+    // Клавиши после рамки относятся к файлам, даже если до неё набирали поиск.
+    h.write("о");
+    h.pull(h.position("кот.jpg"), h.position("отчёт 10.txt"), Modifiers::NONE);
+    h.event(Event::Copy);
+    assert_eq!(h.app.clipboard.as_ref().unwrap().0.len(), 3);
+}
+
+#[test]
+fn band_scrolls_a_long_list() {
+    let folder = Folder::new("band-long");
+    (0..200).for_each(|i| folder.file(&format!("файл {i}.txt"), 1));
+    let empty = Folder::new("band-empty");
+    let mut h = Harness::new(&folder.0, &empty.0);
+    let from = h.position("файл 3.txt");
+    h.quiet(vec![Event::PointerMoved(from)]);
+    h.button(from, true, Modifiers::NONE);
+    let under = Pos2::new(from.x, SIZE.y + 60.0);
+    h.quiet(vec![Event::PointerMoved(under)]);
+    h.wait("конец списка", |h| h.shows("файл 199.txt"));
+    assert_eq!(h.chosen(0).len(), 197);
+    // Обратно до самого начала: лишнее снова не выделено.
+    h.quiet(vec![Event::PointerMoved(Pos2::new(from.x, 0.0))]);
+    h.wait("начало списка", |h| h.shows("файл 0.txt"));
+    h.button(Pos2::new(from.x, 0.0), false, Modifiers::NONE);
+    h.settle();
+    let first = ["файл 0.txt", "файл 1.txt", "файл 2.txt", "файл 3.txt"];
+    assert_eq!(h.chosen(0), first);
+    // Кнопка отпущена: движение мыши больше ничего не выделяет.
+    h.quiet(vec![Event::PointerMoved(from + Vec2::new(0.0, 200.0))]);
+    assert_eq!(h.chosen(0), first);
+}
