@@ -1,0 +1,673 @@
+//! Копирование, перемещение, переименование, удаление в корзину и отмена.
+//!
+//! Работу делает Windows (IFileOperation), как в Проводнике: она же спрашивает о замене,
+//! показывает ход и просит права администратора.
+
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use windows::Win32::Foundation::{E_ABORT, HWND};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize, IBindCtx,
+};
+use windows::Win32::UI::Shell::{
+    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION,
+    FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE,
+    FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation, IFileOperationProgressSink,
+    IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    TSF_DELETE_RECYCLE_IF_POSSIBLE,
+};
+use windows_core::{HRESULT, HSTRING, PCWSTR, Ref, implement};
+
+/// Пользователь сам прервал операцию.
+const CANCELLED: [HRESULT; 3] = [HRESULT(0x8007_04C7_u32 as i32), HRESULT(0x8027_0000_u32 as i32),
+    HRESULT(0x8027_0001_u32 as i32)];
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Work {
+    Copy(Vec<PathBuf>, PathBuf),
+    Move(Vec<PathBuf>, PathBuf),
+    Rename(PathBuf, OsString),
+    Recycle(Vec<PathBuf>),
+    Undo(Vec<Step>),
+}
+
+/// Что получилось с одним файлом или папкой: этого достаточно для отмены.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Step {
+    /// Откуда взялось. `None` — появилось новое, для отмены его нужно убрать в корзину.
+    pub original: Option<PathBuf>,
+    pub now: PathBuf,
+}
+
+#[derive(Default, Debug)]
+pub struct Outcome {
+    pub steps: Vec<Step>,
+    /// Что не удалось отменить: можно попробовать ещё раз.
+    pub left: Vec<Step>,
+    /// Заменено или слито с тем, что уже было: такое отменить нельзя.
+    pub replaced: usize,
+    /// Все удавшиеся пути, их выделит список.
+    pub made: Vec<PathBuf>,
+    pub error: Option<String>,
+}
+
+/// Счётчик идущих операций, общий с окном.
+#[derive(Default)]
+pub struct Busy {
+    count: AtomicUsize,
+    closing: AtomicBool,
+}
+
+impl Busy {
+    pub fn begin(&self) {
+        self.count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn end(&self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.count.load(Ordering::SeqCst) > 0
+    }
+
+    /// Просьба закрыть окно. `false` — придётся подождать.
+    pub fn close(&self) -> bool {
+        self.closing.store(true, Ordering::SeqCst);
+        !self.is_busy()
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    pub fn may_close(&self) -> bool {
+        self.is_closing() && !self.is_busy()
+    }
+}
+
+/// Одна просьба к Windows.
+struct Request {
+    from: PathBuf,
+    /// Папка и имя назначения; `None` — в корзину.
+    to: Option<(PathBuf, OsString)>,
+    copy: bool,
+    /// Исходный шаг, если это отмена.
+    undo: Option<Step>,
+}
+
+/// Выполняет работу и ждёт конца, поэтому не для потока окна.
+/// `quiet` — без окон Windows, на всё «да»: только для тестов.
+pub fn run(window: isize, work: Work, quiet: bool) -> Outcome {
+    // SAFETY: COM открывается и закрывается в этом же потоке, все объекты живут внутри perform.
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let outcome = perform(window, work, quiet);
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        outcome
+    }
+}
+
+fn requests(work: Work) -> Vec<Request> {
+    let into = |from: Vec<PathBuf>, to: PathBuf, copy| {
+        from.into_iter()
+            .filter_map(|from| {
+                let name = from.file_name()?.to_owned();
+                Some(Request { from, to: Some((to.clone(), name)), copy, undo: None })
+            })
+            .collect()
+    };
+    match work {
+        Work::Copy(from, to) => into(from, to, true),
+        Work::Move(from, to) => into(from, to, false),
+        Work::Rename(from, name) => {
+            let to = from.parent().map(|folder| (folder.to_owned(), name));
+            // Без папки назначения просьба значила бы удаление.
+            if to.is_none() {
+                return Vec::new();
+            }
+            vec![Request { from, to, copy: false, undo: None }]
+        }
+        Work::Recycle(from) => from
+            .into_iter()
+            .map(|from| Request { from, to: None, copy: false, undo: None })
+            .collect(),
+        Work::Undo(steps) => steps
+            .into_iter()
+            .rev()
+            .filter_map(|step| {
+                let to = match &step.original {
+                    None => None,
+                    Some(path) => Some((path.parent()?.to_owned(), path.file_name()?.to_owned())),
+                };
+                Some(Request { from: step.now.clone(), to, copy: false, undo: Some(step) })
+            })
+            .collect(),
+    }
+}
+
+/// # Safety
+/// COM должен быть открыт в этом потоке.
+unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
+    let requests = requests(work);
+    let mut outcome = Outcome::default();
+    let log = Rc::new(RefCell::new(Log::default()));
+    // Что занято до начала: заменённое отменить нельзя, и трогать его при отмене тоже.
+    let mut taken = HashSet::new();
+    let mut queued = Vec::new();
+    // SAFETY: условия функции; строки живут дольше вызовов.
+    let result: windows_core::Result<()> = unsafe {
+        (|| {
+            let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            let mut flags = FOF_ALLOWUNDO
+                | FOF_NO_CONNECTED_ELEMENTS
+                | FOF_WANTNUKEWARNING
+                | FOFX_RECYCLEONDELETE
+                | FOFX_SHOWELEVATIONPROMPT;
+            if quiet {
+                flags |= FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+            }
+            // Копия рядом с оригиналом получает новое имя.
+            let beside = |r: &Request| {
+                r.copy && r.to.as_ref().is_some_and(|(to, _)| r.from.parent() == Some(to))
+            };
+            if requests.iter().any(beside) {
+                flags |= FOF_RENAMEONCOLLISION;
+            }
+            operation.SetOperationFlags(FILEOPERATION_FLAGS(flags.0))?;
+            if window != 0 {
+                operation.SetOwnerWindow(HWND(window as _))?;
+            }
+            let sink: IFileOperationProgressSink = Sink(Rc::clone(&log)).into();
+            for request in requests {
+                if let Some(name) = occupied(&request) {
+                    outcome.error = Some(format!("Имя «{name}» здесь уже занято"));
+                    outcome.left.extend(request.undo);
+                    continue;
+                }
+                match add(&operation, &sink, &request) {
+                    Ok(key) => {
+                        let target = request.to.as_ref().map(|(to, name)| to.join(name));
+                        let busy = target.is_some_and(|target| {
+                            let same = lower(&target) == lower(&request.from);
+                            !taken.insert(lower(&target)) || !same && exists(&target)
+                        });
+                        queued.push((request, key, busy));
+                    }
+                    Err(error) => {
+                        outcome.error = Some(format!("{}: {}", request.from.display(), explain(&error)));
+                        outcome.left.extend(request.undo.filter(|step| exists(&step.now)));
+                    }
+                }
+            }
+            if queued.is_empty() { Ok(()) } else { operation.PerformOperations() }
+        })()
+    };
+
+    let log = log.borrow();
+    for (request, key, busy) in queued {
+        let done = log.done.iter().find(|(from, _)| *from == key).map(|(_, to)| to.clone());
+        let gone = !exists(&request.from);
+        match done {
+            Some(Some(now)) if exists(&now) => {
+                let target = request.to.as_ref().map(|(to, name)| to.join(name));
+                if busy && target.is_some_and(|target| lower(&target) == lower(&now)) {
+                    outcome.replaced += 1;
+                } else {
+                    let original = (!request.copy).then(|| request.from.clone());
+                    outcome.steps.push(Step { original, now: now.clone() });
+                }
+                forget_in_bin(&request.from);
+                if !in_bin(&now) {
+                    outcome.made.push(now);
+                }
+            }
+            // Удалилось мимо корзины: вернуть нечего.
+            Some(None) if gone && request.to.is_none() => outcome.replaced += 1,
+            _ => outcome.left.extend(request.undo),
+        }
+    }
+    if log.no_bin {
+        outcome.error = Some("Здесь нет корзины, поэтому ничего не удалено насовсем".into());
+    } else if let Err(error) = result
+        && !CANCELLED.contains(&error.code())
+    {
+        outcome.error = Some(explain(&error));
+    } else if let Some(code) = log.failed {
+        outcome.error = Some(explain(&code.into()));
+    }
+    outcome
+}
+
+/// Переименование в занятое имя затёрло бы чужой файл. Смена только регистра букв не мешает.
+fn occupied(request: &Request) -> Option<String> {
+    let (folder, name) = request.to.as_ref()?;
+    let target = folder.join(name);
+    let rename = !request.copy && request.from.parent() == Some(folder);
+    (rename && lower(&target) != lower(&request.from) && exists(&target))
+        .then(|| name.to_string_lossy().into())
+}
+
+/// Ставит просьбу в очередь и отдаёт путь, по которому её узнает `Sink`.
+unsafe fn add(
+    operation: &IFileOperation,
+    sink: &IFileOperationProgressSink,
+    request: &Request,
+) -> windows_core::Result<PathBuf> {
+    // SAFETY: COM открыт, строки живут до конца вызовов.
+    unsafe {
+        let item: IShellItem =
+            SHCreateItemFromParsingName(&HSTRING::from(request.from.as_os_str()), None::<&IBindCtx>)?;
+        let key = path_of(&item).unwrap_or_else(|| request.from.clone());
+        match &request.to {
+            None => operation.DeleteItem(&item, sink)?,
+            Some((folder, name)) if !request.copy && request.from.parent() == Some(folder) => {
+                operation.RenameItem(&item, &HSTRING::from(name.as_os_str()), sink)?;
+            }
+            Some((folder, name)) => {
+                let folder: IShellItem =
+                    SHCreateItemFromParsingName(&HSTRING::from(folder.as_os_str()), None::<&IBindCtx>)?;
+                let name = HSTRING::from(name.as_os_str());
+                if request.copy {
+                    operation.CopyItem(&item, &folder, &name, sink)?;
+                } else {
+                    operation.MoveItem(&item, &folder, &name, sink)?;
+                }
+            }
+        }
+        Ok(key)
+    }
+}
+
+#[derive(Default)]
+struct Log {
+    /// Откуда и куда; `None` — без нового места.
+    done: Vec<(PathBuf, Option<PathBuf>)>,
+    no_bin: bool,
+    failed: Option<HRESULT>,
+}
+
+/// Windows сообщает сюда, что стало с каждым файлом.
+#[implement(IFileOperationProgressSink)]
+struct Sink(Rc<RefCell<Log>>);
+
+impl Sink {
+    fn note(&self, item: Ref<IShellItem>, result: HRESULT, new: Ref<IShellItem>) {
+        if result.is_ok()
+            && let Some(from) = item.as_ref().and_then(path_of)
+        {
+            self.0.borrow_mut().done.push((from, new.as_ref().and_then(path_of)));
+        }
+        if result.is_err() && !CANCELLED.contains(&result) {
+            self.0.borrow_mut().failed.get_or_insert(result);
+        }
+    }
+}
+
+type Done = windows_core::Result<()>;
+
+impl IFileOperationProgressSink_Impl for Sink_Impl {
+    fn StartOperations(&self) -> Done {
+        Ok(())
+    }
+    fn FinishOperations(&self, _: HRESULT) -> Done {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Done {
+        Ok(())
+    }
+    fn PostRenameItem(
+        &self,
+        _: u32,
+        item: Ref<IShellItem>,
+        _: &PCWSTR,
+        result: HRESULT,
+        new: Ref<IShellItem>,
+    ) -> Done {
+        self.note(item, result, new);
+        Ok(())
+    }
+    fn PreMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Done {
+        Ok(())
+    }
+    fn PostMoveItem(
+        &self,
+        _: u32,
+        item: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        result: HRESULT,
+        new: Ref<IShellItem>,
+    ) -> Done {
+        self.note(item, result, new);
+        Ok(())
+    }
+    fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Done {
+        Ok(())
+    }
+    fn PostCopyItem(
+        &self,
+        _: u32,
+        item: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        result: HRESULT,
+        new: Ref<IShellItem>,
+    ) -> Done {
+        self.note(item, result, new);
+        Ok(())
+    }
+    /// Без этого признака Windows удалила бы файл насовсем: останавливаемся.
+    fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> Done {
+        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+            self.0.borrow_mut().no_bin = true;
+            return Err(E_ABORT.into());
+        }
+        Ok(())
+    }
+    fn PostDeleteItem(&self, _: u32, item: Ref<IShellItem>, result: HRESULT, new: Ref<IShellItem>) -> Done {
+        self.note(item, result, new);
+        Ok(())
+    }
+    fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Done {
+        Ok(())
+    }
+    fn PostNewItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: &PCWSTR,
+        _: u32,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> Done {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> Done {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> Done {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> Done {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> Done {
+        Ok(())
+    }
+}
+
+fn path_of(item: &IShellItem) -> Option<PathBuf> {
+    // SAFETY: строку с нулём на конце выделяет Windows, освобождаем её мы.
+    unsafe {
+        let text = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = OsString::from_wide(text.as_wide());
+        CoTaskMemFree(Some(text.0.cast()));
+        Some(path.into())
+    }
+}
+
+/// Сам путь, без перехода по ссылкам.
+fn exists(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+fn lower(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+fn in_bin(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"))
+}
+
+/// Рядом с файлом `$R…` в корзине лежит запись `$I…`. Файл вернулся — запись больше не нужна.
+fn forget_in_bin(path: &Path) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if let Some(rest) = name.strip_prefix("$R")
+        && in_bin(path)
+        && !exists(path)
+    {
+        let _ = std::fs::remove_file(path.with_file_name(format!("$I{rest}")));
+    }
+}
+
+fn explain(error: &windows_core::Error) -> String {
+    match error.code().0 as u32 {
+        0x8007_0002 | 0x8007_0003 => "не найдено, возможно, уже удалено или перенесено".into(),
+        0x8007_0005 | 0x8027_0021 | 0x8027_0022 | 0x8027_003F => "нет доступа".into(),
+        0x8007_0020 | 0x8027_0027 | 0x8027_0028 => "файл занят другой программой".into(),
+        0x8027_0009 | 0x8027_000A => "папку нельзя поместить в неё саму".into(),
+        0x8007_0070 | 0x8027_0032 | 0x8027_0033 => "на диске не хватает места".into(),
+        code => match error.message().trim() {
+            "" => format!("ошибка 0x{code:08X}"),
+            text => text.to_owned(),
+        },
+    }
+}
+
+/// Проверяет новое имя до обращения к Windows.
+pub fn check_name(text: &str) -> Result<OsString, String> {
+    // Точки и пробелы в конце Windows всё равно отбросит.
+    let name = text.trim_start().trim_end_matches([' ', '.']);
+    if name.is_empty() {
+        return Err("Имя не может быть пустым".into());
+    }
+    if name.contains(|c: char| "\\/:*?\"<>|".contains(c) || c.is_control()) {
+        return Err("В имени нельзя использовать \\ / : * ? \" < > |".into());
+    }
+    Ok(OsStr::new(name).to_owned())
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::folder::tests::Folder;
+
+    /// Убирает из корзины то, что туда положил сам тест.
+    pub fn clean_bin(outcome: &Outcome) {
+        for step in outcome.steps.iter().filter(|step| in_bin(&step.now)) {
+            match step.now.is_dir() {
+                true => std::fs::remove_dir_all(&step.now).unwrap(),
+                false => std::fs::remove_file(&step.now).unwrap(),
+            }
+            forget_in_bin(&step.now);
+        }
+    }
+
+    fn go(work: Work) -> Outcome {
+        std::thread::spawn(|| run(0, work, true)).join().unwrap()
+    }
+
+    fn undo(outcome: &Outcome) -> Outcome {
+        go(Work::Undo(outcome.steps.clone()))
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// Папки «а» и «б», в «а» файл и вложенная папка.
+    fn sample(name: &str) -> (Folder, PathBuf, PathBuf) {
+        let folder = Folder::new(name);
+        let (a, b) = (folder.0.join("а"), folder.0.join("б"));
+        std::fs::create_dir_all(a.join("альбом")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("кот.txt"), "кот").unwrap();
+        std::fs::write(a.join("альбом").join("лето.txt"), "лето").unwrap();
+        (folder, a, b)
+    }
+
+    #[test]
+    fn copies_and_takes_copies_back() {
+        let (_folder, a, b) = sample("copy");
+        let done = go(Work::Copy(vec![a.join("кот.txt"), a.join("альбом")], b.clone()));
+        assert_eq!((done.steps.len(), done.replaced, &done.error), (2, 0, &None), "{done:?}");
+        assert_eq!(read(&b.join("альбом").join("лето.txt")), "лето");
+        assert_eq!(read(&a.join("кот.txt")), "кот");
+        let back = undo(&done);
+        assert!(back.left.is_empty() && back.error.is_none(), "{back:?}");
+        assert_eq!(std::fs::read_dir(&b).unwrap().count(), 0);
+        assert_eq!(read(&a.join("альбом").join("лето.txt")), "лето");
+        // Копии ушли в корзину, а не пропали.
+        assert!(back.steps.len() == 2 && back.steps.iter().all(|s| in_bin(&s.now)), "{back:?}");
+        clean_bin(&back);
+    }
+
+    #[test]
+    fn copy_beside_gets_a_new_name() {
+        let (_folder, a, _) = sample("beside");
+        let done = go(Work::Copy(vec![a.join("кот.txt")], a.clone()));
+        assert_eq!(done.steps.len(), 1, "{done:?}");
+        assert_ne!(done.steps[0].now, a.join("кот.txt"));
+        assert_eq!((read(&done.steps[0].now).as_str(), read(&a.join("кот.txt")).as_str()), ("кот", "кот"));
+        clean_bin(&undo(&done));
+        assert_eq!(read(&a.join("кот.txt")), "кот");
+    }
+
+    #[test]
+    fn moves_there_and_back() {
+        let (_folder, a, b) = sample("move");
+        let done = go(Work::Move(vec![a.join("кот.txt"), a.join("альбом")], b.clone()));
+        assert_eq!(std::fs::read_dir(&a).unwrap().count(), 0);
+        assert_eq!(read(&b.join("альбом").join("лето.txt")), "лето");
+        let back = undo(&done);
+        assert!(back.left.is_empty(), "{back:?}");
+        assert_eq!(read(&a.join("кот.txt")), "кот");
+        assert_eq!(read(&a.join("альбом").join("лето.txt")), "лето");
+        assert_eq!(std::fs::read_dir(&b).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn undo_never_touches_what_was_there_before() {
+        let (_folder, a, b) = sample("merge");
+        std::fs::create_dir(b.join("альбом")).unwrap();
+        std::fs::write(b.join("альбом").join("своё.txt"), "своё").unwrap();
+        std::fs::write(b.join("кот.txt"), "старый").unwrap();
+        let done = go(Work::Copy(vec![a.join("альбом"), a.join("кот.txt")], b.clone()));
+        assert_eq!((done.steps.len(), done.replaced), (0, 2), "{done:?}");
+        assert_eq!(read(&b.join("альбом").join("своё.txt")), "своё");
+        assert_eq!(read(&b.join("альбом").join("лето.txt")), "лето");
+    }
+
+    #[test]
+    fn renames_and_renames_back() {
+        let (_folder, a, _) = sample("rename");
+        for name in ["пёс.txt", "КОТ.txt"] {
+            let done = go(Work::Rename(a.join("кот.txt"), name.into()));
+            assert_eq!(done.steps, [Step { original: Some(a.join("кот.txt")), now: a.join(name) }]);
+            let back = undo(&done);
+            assert!(back.left.is_empty(), "{back:?}");
+            let names: Vec<_> = std::fs::read_dir(&a).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert!(names.contains(&"кот.txt".into()), "{names:?}");
+        }
+        // Чужой файл с таким именем остаётся цел.
+        std::fs::write(a.join("пёс.txt"), "пёс").unwrap();
+        let done = go(Work::Rename(a.join("кот.txt"), "пёс.txt".into()));
+        assert_eq!(read(&a.join("пёс.txt")), "пёс", "{done:?}");
+    }
+
+    #[test]
+    fn recycles_and_restores() {
+        let (_folder, a, _) = sample("bin");
+        let paths = vec![a.join("кот.txt"), a.join("альбом")];
+        let done = go(Work::Recycle(paths.clone()));
+        assert!(!exists(&paths[0]) && !exists(&paths[1]), "{done:?}");
+        assert!(done.steps.len() == 2 && done.steps.iter().all(|s| in_bin(&s.now)), "{done:?}");
+        let records: Vec<_> = done
+            .steps
+            .iter()
+            .map(|s| {
+                let name = s.now.file_name().unwrap().to_string_lossy().replacen("$R", "$I", 1);
+                s.now.with_file_name(name)
+            })
+            .collect();
+        assert!(records.iter().all(|r| exists(r)));
+        let back = undo(&done);
+        assert!(back.left.is_empty() && back.error.is_none(), "{back:?}");
+        assert_eq!(read(&paths[0]), "кот");
+        assert_eq!(read(&paths[1].join("лето.txt")), "лето");
+        assert!(!records.iter().any(|r| exists(r)), "в корзине остались записи");
+    }
+
+    #[test]
+    fn busy_and_missing_files_are_reported() {
+        let (_folder, a, b) = sample("busy");
+        use std::os::windows::fs::OpenOptionsExt;
+        let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(a.join("кот.txt")).unwrap();
+        let done = go(Work::Recycle(vec![a.join("кот.txt")]));
+        assert!(done.steps.is_empty(), "{done:?}");
+        assert_eq!(done.error.as_deref(), Some("файл занят другой программой"));
+        assert_eq!(read(&a.join("кот.txt")), "кот");
+        drop(open);
+        let done = go(Work::Move(vec![a.join("нет"), a.join("кот.txt")], b.clone()));
+        assert!(done.error.is_some() && done.steps.len() == 1, "{done:?}");
+        assert_eq!(read(&b.join("кот.txt")), "кот");
+    }
+
+    /// Где корзины нет, Windows удаляла бы насовсем. Создаём такой случай, не прося о корзине.
+    #[test]
+    fn never_deletes_for_good() {
+        let (_folder, a, _) = sample("no-bin");
+        let path = a.join("кот.txt");
+        let log = Rc::new(RefCell::new(Log::default()));
+        // SAFETY: COM открыт в этом потоке до конца теста.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).unwrap();
+            operation.SetOperationFlags(FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).unwrap();
+            let sink = Sink(Rc::clone(&log)).into();
+            let request = Request { from: path.clone(), to: None, copy: false, undo: None };
+            add(&operation, &sink, &request).unwrap();
+            let _ = operation.PerformOperations();
+        }
+        assert!(log.borrow().no_bin && log.borrow().done.is_empty());
+        assert_eq!(read(&path), "кот");
+    }
+
+    /// Как в настоящей программе, с окнами Windows: на мелких файлах они не появляются.
+    #[test]
+    #[ignore = "при неожиданности Windows покажет вопрос: запускать отдельно"]
+    fn works_with_windows_dialogs_allowed() {
+        let (_folder, a, b) = sample("loud");
+        let loud = |work| std::thread::spawn(|| run(0, work, false)).join().unwrap();
+        for work in [
+            Work::Move(vec![a.join("альбом"), a.join("кот.txt")], b.clone()),
+            Work::Rename(a.join("кот.txt"), "пёс.txt".into()),
+            Work::Recycle(vec![a.join("альбом"), a.join("кот.txt")]),
+        ] {
+            let done = loud(work);
+            assert!(!done.steps.is_empty() && done.error.is_none(), "{done:?}");
+            let back = loud(Work::Undo(done.steps));
+            assert!(back.left.is_empty() && back.error.is_none(), "{back:?}");
+            assert_eq!(read(&a.join("кот.txt")), "кот");
+            assert_eq!(read(&a.join("альбом").join("лето.txt")), "лето");
+        }
+    }
+
+    #[test]
+    fn checks_names() {
+        assert_eq!(check_name(" отчёт 2.txt. ").unwrap(), "отчёт 2.txt");
+        for bad in ["", " . ", "а/б", "что?", "a\nb"] {
+            assert!(check_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn window_waits_for_work() {
+        let busy = Busy::default();
+        busy.begin();
+        assert!(!busy.close() && !busy.may_close());
+        busy.end();
+        assert!(busy.may_close());
+    }
+}

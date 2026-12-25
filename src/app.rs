@@ -1,0 +1,1894 @@
+//! Окно: верхняя строка, места и диски слева, одна или две панели с вкладками.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use egui::text::{CCursor, CCursorRange, LayoutJob, TextWrapping};
+use egui::{
+    Align, Align2, Color32, Event, FocusDirection, FontId, Id, Key, Layout, Modifiers, PointerButton,
+    Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2,
+    ViewportCommand,
+};
+
+use crate::folder::{Entry, Known, SortBy, Watcher};
+use crate::format;
+use crate::icons::{self, IconId, Icons};
+use crate::ops::{self, Busy, Outcome, Step, Work};
+use crate::pane::{Pane, Tab, name_of};
+use crate::places::{self, Drives, Place};
+use crate::prefs::Prefs;
+use crate::preview::{About, Ask, File, Preview};
+use crate::sizes::Sizes;
+use crate::{shell, shortcut};
+
+pub const ACCENT: Color32 = Color32::from_rgb(78, 140, 255);
+const ERROR: Color32 = Color32::from_rgb(215, 80, 70);
+pub const ROW: f32 = 28.0;
+/// Верхняя полоса: она же заголовок окна.
+const TOP: f32 = 48.0;
+const SIDE: f32 = 196.0;
+const TABS: f32 = 42.0;
+const FOOTER: f32 = 30.0;
+const BAR: f32 = 48.0;
+/// Просвет между карточками.
+const GAP: f32 = 8.0;
+/// Ширина кнопок окна вместе с просветами.
+pub const WINDOW_BUTTON: f32 = 42.0;
+
+/// Значки из шрифта Windows.
+pub mod glyph {
+    pub const BACK: &str = "\u{E72B}";
+    pub const FORWARD: &str = "\u{E72A}";
+    pub const UP: &str = "\u{E74A}";
+    pub const SEARCH: &str = "\u{E721}";
+    pub const EYE: &str = "\u{E890}";
+    pub const CLEAR: &str = "\u{E711}";
+    pub const COPY: &str = "\u{E8C8}";
+    pub const MOVE: &str = "\u{E8DE}";
+    pub const CUT: &str = "\u{E8C6}";
+    pub const PASTE: &str = "\u{E77F}";
+    pub const RENAME: &str = "\u{E8AC}";
+    pub const BIN: &str = "\u{E74D}";
+    pub const UNDO: &str = "\u{E7A7}";
+    pub const FOLDER: &str = "\u{E8B7}";
+    pub const NEXT: &str = "\u{E76C}";
+    pub const OPEN: &str = "\u{E8A7}";
+    pub const PAGE: &str = "\u{E7C3}";
+    pub const WARNING: &str = "\u{E7BA}";
+}
+/// Сколько последних действий можно отменить.
+const HISTORY: usize = 50;
+/// После долгой операции выделение не трогаем: человек уже занят другим.
+/// В тестах предела нет: на занятом компьютере и мелочь может длиться дольше.
+const SELECT_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 600 } else { 3 });
+const OBJECTS: [&str; 3] = ["объект", "объекта", "объектов"];
+/// Как часто проверять, не изменились ли открытые папки.
+const WATCH: Duration = Duration::from_secs(1);
+/// Папки больше этой сами перечитываются, только когда в них что-то добавили или убрали.
+const SMALL: usize = 5000;
+
+/// Что сделать с папкой или файлом. Выполняется после рисования кадра.
+enum Action {
+    /// Открыть строку списка: папку здесь, файл в его программе.
+    Enter(usize, PathBuf),
+    Go(PathBuf),
+    NewTab(usize, PathBuf),
+    CloseTab(usize, usize),
+    OtherPane(usize, PathBuf),
+    ShowInExplorer(PathBuf),
+    /// Второе — выделить ли результат.
+    Work(Work, bool),
+    ToOther { cut: bool },
+    Clip { cut: bool },
+    Paste,
+    Rename,
+    Recycle,
+    Undo,
+    Look,
+}
+
+/// Имя, которое сейчас правят прямо в списке.
+struct Rename {
+    pane: usize,
+    tab: u64,
+    folder: PathBuf,
+    name: OsString,
+    text: String,
+    /// Поле только что появилось: взять ввод на себя.
+    fresh: bool,
+    drawn: bool,
+}
+
+/// Законченная операция.
+struct Finished {
+    outcome: Outcome,
+    /// «Скопировано» и «копирование»: для сообщения и для отмены.
+    words: [&'static str; 2],
+    what: String,
+    undo: bool,
+    select: bool,
+    started: Instant,
+    /// Вкладка, из которой всё началось, и строка, на которую встать.
+    from: (u64, Option<OsString>),
+    /// Вырезанное вставлено: буфер больше не нужен.
+    clear: bool,
+}
+
+struct Message {
+    text: String,
+    is_error: bool,
+}
+
+pub struct App {
+    pub window: Arc<AtomicIsize>,
+    pub panes: [Pane; 2],
+    pub active: usize,
+    pub two: bool,
+    omni: String,
+    /// Строку сейчас правят, менять её текст нельзя.
+    typing: bool,
+    places: Vec<Place>,
+    drives: Drives,
+    letters: u32,
+    icons: Icons,
+    watcher: Watcher,
+    pub sizes: Sizes,
+    /// Какие вкладки и папки были видны в прошлом кадре.
+    open: [Option<(u64, PathBuf)>; 2],
+    checked: Instant,
+    focused: bool,
+    message: Option<Message>,
+    pub busy: Arc<Busy>,
+    finished: (Sender<Finished>, Receiver<Finished>),
+    /// Что можно отменить, последнее в конце.
+    history: Vec<(String, Vec<Step>)>,
+    rename: Option<Rename>,
+    /// Просмотр открыт и следует за выделением.
+    pub preview: Option<Preview>,
+    errors: (Sender<String>, Receiver<String>),
+    actions: Vec<Action>,
+    now: u64,
+    /// Сколько строк помещается в панели, для PageUp и PageDown.
+    page: usize,
+    /// Тесты проверяют, что должно открыться, но ничего не запускают.
+    #[cfg(test)]
+    pub opened: Vec<PathBuf>,
+    #[cfg(test)]
+    pub clipboard: Option<(Vec<PathBuf>, bool)>,
+    #[cfg(test)]
+    pub binned: Vec<Step>,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, prefs: &Prefs) -> Self {
+        let places = places::places();
+        let root = PathBuf::from(std::env::var("SystemDrive").unwrap_or("C:".into()) + "\\");
+        let home = |title| {
+            let place = places.iter().find(|p| p.title == title);
+            place.map_or(root.as_path(), |p| p.path.as_path())
+        };
+        let mut panes =
+            [("Загрузки", 0), ("Документы", 1)].map(|(title, n)| Pane::new(&prefs.panes[n], home(title)));
+        let shown = if prefs.two { 0..2 } else { prefs.active..prefs.active + 1 };
+        panes[shown].iter_mut().for_each(|pane| pane.update(ctx));
+        Self {
+            window: Arc::new(AtomicIsize::new(0)),
+            panes,
+            active: prefs.active,
+            two: prefs.two,
+            omni: String::new(),
+            typing: false,
+            places,
+            drives: Drives::start(ctx.clone()),
+            letters: places::letters(),
+            icons: Icons::start(ctx),
+            watcher: Watcher::start(ctx.clone()),
+            sizes: Sizes::default(),
+            open: [None, None],
+            checked: Instant::now(),
+            focused: true,
+            message: None,
+            busy: Arc::default(),
+            finished: channel(),
+            history: Vec::new(),
+            rename: None,
+            preview: None,
+            errors: channel(),
+            actions: Vec::new(),
+            now: format::now(),
+            page: 10,
+            #[cfg(test)]
+            opened: Vec::new(),
+            #[cfg(test)]
+            clipboard: None,
+            #[cfg(test)]
+            binned: Vec::new(),
+        }
+    }
+
+    pub fn prefs(&self, size: [f64; 2]) -> Prefs {
+        let panes = [self.panes[0].prefs(), self.panes[1].prefs()];
+        Prefs { size, two: self.two, active: self.active, panes }
+    }
+
+    fn pane(&mut self) -> &mut Pane {
+        &mut self.panes[self.active]
+    }
+
+    fn visible(&self) -> Vec<usize> {
+        if self.two { vec![0, 1] } else { vec![self.active] }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.now = format::now();
+        self.icons.receive(ctx.pixels_per_point());
+        self.drives.receive();
+        if let Some(error) = self.errors.1.try_iter().last() {
+            self.fail(error);
+        }
+        while let Ok(finished) = self.finished.1.try_recv() {
+            self.finish(&ctx, finished);
+        }
+        self.keys(&ctx);
+        self.watch(&ctx);
+        for n in self.visible() {
+            self.panes[n].update(&ctx);
+        }
+        self.count(&ctx);
+
+        let all = ui.max_rect();
+        ui.painter().rect_filled(all, 0.0, ui.visuals().panel_fill);
+        let (top, rest) = all.split_top_bottom_at_y(all.top() + TOP);
+        let (rest, bar) = rest.split_top_bottom_at_y(rest.bottom() - BAR);
+        let (side, main) = rest.split_left_right_at_x(rest.left() + SIDE);
+        let main = main.with_max_x(main.right() - GAP);
+        if let Some(rename) = &mut self.rename {
+            rename.drawn = false;
+        }
+        self.top(&mut area(ui, top, "top"));
+        self.side(&mut area(ui, side.shrink2(Vec2::new(GAP, 0.0)), "side"));
+        let visible = self.visible();
+        let width = (main.width() + GAP) / visible.len() as f32;
+        for (i, n) in visible.into_iter().enumerate() {
+            let left = (main.left() + width * i as f32).round();
+            let right = (main.left() + width * (i + 1) as f32 - GAP).round();
+            let rect = Rect::from_x_y_ranges(left..=right, main.y_range());
+            self.pane_ui(&mut area(ui, rect, ("pane", n)), n);
+        }
+        self.bar(&mut area(ui, bar.with_min_x(main.left()).shrink2(Vec2::new(0.0, GAP)), "bar"));
+        if !ui.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            // Сверху рамки Windows больше нет, а край окна должен быть виден на любом фоне.
+            let line = Stroke::new(1.0, ui.visuals().window_stroke.color);
+            ui.painter().hline(all.x_range(), all.top() + 0.5, line);
+        }
+        self.preview_ui(&ctx, rest_of(all));
+        // Строка исчезла или открыта другая папка: править больше нечего.
+        self.rename.take_if(|rename| !rename.drawn && !rename.fresh);
+        for action in std::mem::take(&mut self.actions) {
+            self.act(&ctx, action);
+        }
+    }
+
+    /// Размеры папок для открытых списков.
+    fn count(&mut self, ctx: &egui::Context) {
+        let visible = self.visible();
+        for n in 0..2 {
+            let tab = self.panes[n].tab();
+            let now = visible.contains(&n).then(|| (tab.id, tab.path.clone()));
+            if self.open[n] != now {
+                if let Some((_, path)) = &now {
+                    self.sizes.renew(path, false);
+                }
+                // Сообщение относилось к прошлой папке.
+                self.message = None;
+                self.open[n] = now;
+            }
+        }
+        let open: Vec<&Path> = visible.iter().map(|&n| self.panes[n].tab().path.as_path()).collect();
+        self.sizes.receive(ctx, &open);
+        for n in visible {
+            let view = self.panes[n].view;
+            let tab = self.panes[n].tab_mut();
+            let versions = (tab.listing.version, self.sizes.version);
+            if tab.filled == versions || tab.listing.is_reading() {
+                continue;
+            }
+            self.sizes.fill(ctx, &tab.path, &mut tab.listing.entries, view.hidden);
+            // Пока идёт подсчёт, строки не прыгают под мышью: порядок меняется один раз в конце.
+            let changed = tab.filled.0 != versions.0;
+            if view.sort == SortBy::Size && (changed || !self.sizes.is_counting(&tab.path)) {
+                tab.arrange(view);
+            }
+            tab.filled = (tab.listing.version, self.sizes.version);
+        }
+    }
+
+    fn watch(&mut self, ctx: &egui::Context) {
+        for path in self.watcher.changed() {
+            for n in self.visible() {
+                if self.panes[n].tab().path == path {
+                    self.panes[n].refresh(ctx);
+                }
+            }
+        }
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.focused {
+            // Вернулись в окно: у файлов могли измениться размер и дата.
+            self.drives.refresh();
+            for n in self.visible() {
+                if self.panes[n].tab().listing.entries.len() < SMALL {
+                    self.panes[n].refresh(ctx);
+                }
+            }
+        }
+        self.focused = focused;
+        if self.checked.elapsed() >= WATCH {
+            self.checked = Instant::now();
+            let letters = places::letters();
+            if letters != self.letters {
+                self.letters = letters;
+                self.drives.refresh();
+            }
+            for n in self.visible() {
+                let tab = self.panes[n].tab();
+                if !tab.listing.is_reading() {
+                    self.watcher.ask(&tab.path, tab.listing.stamp);
+                }
+            }
+        }
+        ctx.request_repaint_after(WATCH);
+    }
+
+    fn act(&mut self, ctx: &egui::Context, action: Action) {
+        self.message = None;
+        match action {
+            Action::Enter(n, path) => {
+                self.active = n;
+                let tab = self.panes[n].tab();
+                let is_dir = tab.listing.entries.iter().any(|e| e.is_dir && tab.path.join(&e.name) == path);
+                if is_dir {
+                    return self.panes[n].go(ctx, path, None);
+                }
+                // Ярлык на папку открываем здесь же, а не в Проводнике.
+                match shortcut::target(&path).filter(|t| t.is_dir()) {
+                    Some(target) => self.panes[n].go(ctx, target, None),
+                    None => self.open(ctx, path),
+                }
+            }
+            Action::Go(path) => self.pane().go(ctx, path, None),
+            Action::NewTab(n, path) => {
+                self.active = n;
+                self.panes[n].open_tab(path);
+            }
+            Action::CloseTab(n, at) => self.panes[n].close_tab(at),
+            Action::OtherPane(n, path) => {
+                self.two = true;
+                self.active = 1 - n;
+                self.pane().go(ctx, path, None);
+            }
+            Action::ShowInExplorer(path) => {
+                self.in_background(ctx, move |_| shell::show_in_folder(&path));
+            }
+            Action::Work(work, select) => self.start(ctx, work, select),
+            Action::ToOther { cut } => {
+                let to = self.panes[1 - self.active].tab().path.clone();
+                self.transfer(ctx, self.selected_paths(), to, cut);
+            }
+            Action::Clip { cut } => self.clip(cut),
+            Action::Paste => match self.read_clipboard() {
+                Some((paths, cut)) => {
+                    let to = self.pane().tab().path.clone();
+                    self.transfer(ctx, paths, to, cut);
+                }
+                None => self.fail("В буфере нет файлов".into()),
+            },
+            Action::Rename => self.begin_rename(),
+            Action::Recycle => {
+                let paths = self.selected_paths();
+                if !paths.is_empty() {
+                    self.start(ctx, Work::Recycle(paths), true);
+                }
+            }
+            Action::Look => {
+                if self.pane().tab().selected().is_some() {
+                    self.preview = Some(Preview::start(ctx.clone()));
+                }
+            }
+            Action::Undo => self.undo(ctx),
+        }
+        ctx.request_repaint();
+    }
+
+    fn fail(&mut self, text: String) {
+        self.message = Some(Message { text, is_error: true });
+    }
+
+    fn tell(&mut self, text: String) {
+        self.message = Some(Message { text, is_error: false });
+    }
+
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        let tab = self.panes[self.active].tab();
+        tab.selection().into_iter().map(|e| tab.path.join(&e.name)).collect()
+    }
+
+    fn transfer(&mut self, ctx: &egui::Context, mut paths: Vec<PathBuf>, to: PathBuf, cut: bool) {
+        if cut {
+            paths.retain(|path| path.parent() != Some(&to));
+            if paths.is_empty() {
+                return self.fail("Файлы уже лежат в этой папке".into());
+            }
+        }
+        if !paths.is_empty() {
+            let work = if cut { Work::Move(paths, to) } else { Work::Copy(paths, to) };
+            self.start(ctx, work, true);
+        }
+    }
+
+    fn undo(&mut self, ctx: &egui::Context) {
+        if self.busy.is_busy() {
+            return self.fail("Сначала дождитесь конца текущей операции".into());
+        }
+        match self.history.pop() {
+            Some((what, steps)) => self.launch(ctx, Work::Undo(steps), ["Отменено", ""], what, true),
+            None => self.tell("Отменять нечего".into()),
+        }
+    }
+
+    fn start(&mut self, ctx: &egui::Context, work: Work, select: bool) {
+        let (words, paths) = match &work {
+            Work::Copy(paths, _) => (["Скопировано", "копирование"], &paths[..]),
+            Work::Move(paths, _) => (["Перемещено", "перемещение"], &paths[..]),
+            Work::Rename(path, _) => (["Переименовано", "переименование"], std::slice::from_ref(path)),
+            Work::Recycle(paths) => (["В корзине", "удаление"], &paths[..]),
+            Work::Undo(_) => return,
+        };
+        let what = match paths {
+            [path] => name_of(path),
+            _ => format::count(paths.len(), OBJECTS),
+        };
+        self.launch(ctx, work, words, what, select);
+    }
+
+    fn launch(
+        &mut self,
+        ctx: &egui::Context,
+        work: Work,
+        words: [&'static str; 2],
+        what: String,
+        select: bool,
+    ) {
+        let tab = self.panes[self.active].tab();
+        let from = (tab.id, tab.neighbour());
+        let undo = matches!(work, Work::Undo(_));
+        let clear = match (&work, self.read_clipboard()) {
+            (Work::Move(paths, _), Some((clip, true))) => *paths == clip,
+            _ => false,
+        };
+        let (ctx, done, busy) = (ctx.clone(), self.finished.0.clone(), Arc::clone(&self.busy));
+        let window = self.window.load(Ordering::Relaxed);
+        let started = Instant::now();
+        busy.begin();
+        std::thread::spawn(move || {
+            let outcome = ops::run(window, work, cfg!(test));
+            let _ = done.send(Finished { outcome, words, what, undo, select, started, from, clear });
+            busy.end();
+            ctx.request_repaint();
+        });
+    }
+
+    fn finish(&mut self, ctx: &egui::Context, done: Finished) {
+        let Finished { outcome, words, what, undo, .. } = done;
+        #[cfg(test)]
+        self.binned.extend(outcome.steps.iter().filter(|_| undo).cloned());
+        for step in outcome.steps.iter().chain(&outcome.left) {
+            self.sizes.touched(&step.now);
+            step.original.iter().for_each(|path| self.sizes.touched(path));
+        }
+        outcome.made.iter().for_each(|path| self.sizes.touched(path));
+        let removed = !undo && outcome.steps.iter().any(|step| step.original.is_some());
+        let worked = !outcome.steps.is_empty() || outcome.replaced > 0;
+        let mut text = format!("{}: {what}", words[0]);
+        if undo {
+            if !outcome.left.is_empty() {
+                self.history.push((what, outcome.left));
+            }
+        } else {
+            if outcome.replaced > 0 {
+                let count = format::count(outcome.replaced, OBJECTS);
+                text += &format!(". Заменено или объединено: {count}, это отменить нельзя");
+            }
+            if !outcome.steps.is_empty() {
+                self.history.push((format!("{} ({what})", words[1]), outcome.steps));
+                if self.history.len() > HISTORY {
+                    self.history.remove(0);
+                }
+            }
+        }
+        match outcome.error {
+            Some(error) if worked => self.fail(format!("Сделано не всё: {error}")),
+            Some(error) => self.fail(format!("Не получилось: {error}")),
+            None if worked => self.tell(text),
+            // Пользователь сам отказался в окне Windows.
+            None => self.tell("Ничего не изменилось".into()),
+        }
+        if done.clear && worked {
+            self.clear_clipboard();
+        }
+        let select = done.select && worked && done.started.elapsed() < SELECT_WITHIN;
+        for n in self.visible() {
+            let tab = self.panes[n].tab_mut();
+            if select {
+                let here = outcome.made.iter().filter(|path| path.parent() == Some(&tab.path));
+                let names: Vec<_> = here.filter_map(|p| p.file_name()).map(OsString::from).collect();
+                // Скопированное остаётся выделенным на прежнем месте.
+                let chosen = tab.selection();
+                // Список мог обновиться раньше, и тогда выделения уже нет.
+                let left = removed && chosen.is_empty()
+                    || chosen.iter().any(|e| !tab.path.join(&e.name).exists());
+                if !names.is_empty() {
+                    tab.select_later(names);
+                } else if tab.id == done.from.0 && left {
+                    tab.select_later(done.from.1.iter().cloned().collect());
+                }
+            }
+            self.panes[n].reload(ctx);
+        }
+        self.drives.refresh();
+    }
+
+    fn clip(&mut self, cut: bool) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let what = format::count(paths.len(), OBJECTS);
+        if !self.write_clipboard(paths, cut) {
+            return self.fail("Буфер обмена занят другой программой, попробуйте ещё раз".into());
+        }
+        self.tell(match cut {
+            true => format!("Вырезано: {what}. Ctrl+V переместит"),
+            false => format!("В буфере: {what}. Ctrl+V вставит копию"),
+        });
+    }
+
+    #[cfg(not(test))]
+    fn write_clipboard(&mut self, paths: Vec<PathBuf>, cut: bool) -> bool {
+        shell::set_clipboard_files(self.window.load(Ordering::Relaxed), &paths, cut)
+    }
+
+    #[cfg(not(test))]
+    fn read_clipboard(&self) -> Option<(Vec<PathBuf>, bool)> {
+        shell::clipboard_files(self.window.load(Ordering::Relaxed))
+    }
+
+    #[cfg(not(test))]
+    fn clear_clipboard(&mut self) {
+        shell::clear_clipboard(self.window.load(Ordering::Relaxed));
+    }
+
+    #[cfg(test)]
+    fn write_clipboard(&mut self, paths: Vec<PathBuf>, cut: bool) -> bool {
+        self.clipboard = Some((paths, cut));
+        true
+    }
+
+    #[cfg(test)]
+    fn read_clipboard(&self) -> Option<(Vec<PathBuf>, bool)> {
+        self.clipboard.clone()
+    }
+
+    #[cfg(test)]
+    fn clear_clipboard(&mut self) {
+        self.clipboard = None;
+    }
+
+    fn begin_rename(&mut self) {
+        let pane = self.active;
+        let tab = self.panes[pane].tab_mut();
+        let [entry] = tab.selection()[..] else {
+            return self.fail("Чтобы переименовать, выделите что-нибудь одно".into());
+        };
+        self.rename = Some(Rename {
+            pane,
+            tab: tab.id,
+            folder: tab.path.clone(),
+            name: entry.name.clone(),
+            text: entry.text.to_string(),
+            fresh: true,
+            drawn: false,
+        });
+        tab.reveal = true;
+    }
+
+    /// `select` — выделить файл под новым именем. Если щёлкнули по другой строке, остаётся она.
+    fn commit_rename(&mut self, select: bool) {
+        let Some(rename) = self.rename.take() else { return };
+        if rename.text == rename.name.to_string_lossy() {
+            return;
+        }
+        match ops::check_name(&rename.text) {
+            Ok(name) => {
+                let work = Work::Rename(rename.folder.join(rename.name), name);
+                self.actions.push(Action::Work(work, select));
+            }
+            Err(error) => self.fail(error),
+        }
+    }
+
+    #[cfg(test)]
+    fn open(&mut self, _: &egui::Context, path: PathBuf) {
+        self.opened.push(path);
+    }
+
+    #[cfg(not(test))]
+    fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.in_background(ctx, move |window| {
+            shell::open(window, &path).map_err(|e| format!("{}: {e}", name_of(&path)))
+        });
+    }
+
+    fn in_background(
+        &self,
+        ctx: &egui::Context,
+        work: impl FnOnce(isize) -> Result<(), String> + Send + 'static,
+    ) {
+        let (ctx, errors) = (ctx.clone(), self.errors.0.clone());
+        let window = self.window.load(Ordering::Relaxed);
+        std::thread::spawn(move || {
+            if let Err(error) = work(window) {
+                let _ = errors.send(error);
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn omni_id() -> Id {
+        Id::unique("omni")
+    }
+
+    fn focus_omni(&mut self, ctx: &egui::Context, all: bool) {
+        let id = Self::omni_id();
+        ctx.memory_mut(|m| m.request_focus(id));
+        let end = CCursor::new(self.omni.chars().count());
+        let start = if all { CCursor::new(0) } else { end };
+        let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(start, end)));
+        TextEdit::store_state(ctx, id, state);
+        self.typing = true;
+    }
+
+    fn leave_omni(&mut self, ctx: &egui::Context) {
+        ctx.memory_mut(|m| m.surrender_focus(Self::omni_id()));
+        self.typing = false;
+    }
+
+    /// Клавиши разбираются до рисования: иначе Tab и стрелки забрала бы сама egui.
+    fn keys(&mut self, ctx: &egui::Context) {
+        let menu = egui::Popup::is_any_open(ctx);
+        let pressed = |modifiers: Modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
+        let (ctrl, alt, none) = (Modifiers::CTRL, Modifiers::ALT, Modifiers::NONE);
+
+        if self.rename.is_some() {
+            if pressed(none, Key::Enter) {
+                self.commit_rename(true);
+            } else if pressed(none, Key::Escape) {
+                self.rename = None;
+            }
+            return;
+        }
+
+        if pressed(ctrl | Modifiers::SHIFT, Key::Tab) {
+            let pane = self.pane();
+            pane.current = (pane.current + pane.tabs.len() - 1) % pane.tabs.len();
+        }
+        if pressed(ctrl, Key::Tab) {
+            let pane = self.pane();
+            pane.current = (pane.current + 1) % pane.tabs.len();
+        }
+        if pressed(none, Key::Tab) {
+            self.leave_omni(ctx);
+            if self.two {
+                self.active = 1 - self.active;
+            }
+        }
+        ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
+        if pressed(ctrl, Key::T) {
+            let path = self.pane().tab().path.clone();
+            self.pane().open_tab(path);
+        }
+        if pressed(ctrl, Key::W) {
+            let at = self.pane().current;
+            self.pane().close_tab(at);
+        }
+        if pressed(ctrl, Key::H) {
+            let pane = self.pane();
+            pane.view.hidden = !pane.view.hidden;
+            pane.arrange_all();
+        }
+        if pressed(none, Key::F5) {
+            self.drives.refresh();
+            for n in self.visible() {
+                self.sizes.renew(&self.panes[n].tab().path, true);
+                self.panes[n].refresh(ctx);
+            }
+        }
+        if pressed(ctrl, Key::L) || pressed(alt, Key::D) || pressed(none, Key::F4) {
+            self.omni = self.pane().tab().path.display().to_string();
+            self.focus_omni(ctx, true);
+        }
+        if pressed(ctrl, Key::F) {
+            self.omni = self.pane().tab().filter.clone();
+            self.focus_omni(ctx, true);
+        }
+        let (back, forward) = ctx.input(|i| {
+            let clicked = |button| i.pointer.button_clicked(button);
+            (clicked(PointerButton::Extra1), clicked(PointerButton::Extra2))
+        });
+        if pressed(alt, Key::ArrowLeft) || back {
+            self.pane().go_history(ctx, true);
+        }
+        if pressed(alt, Key::ArrowRight) || forward {
+            self.pane().go_history(ctx, false);
+        }
+        if pressed(alt, Key::ArrowUp) {
+            self.pane().go_up(ctx);
+        }
+
+        if menu {
+            return;
+        }
+        if self.preview.is_some() {
+            return self.preview_keys(ctx);
+        }
+        if self.typing {
+            if pressed(none, Key::Escape) {
+                self.pane().set_filter("");
+                self.leave_omni(ctx);
+            } else if pressed(none, Key::Enter) {
+                self.submit(ctx);
+            } else if pressed(none, Key::ArrowDown) {
+                self.leave_omni(ctx);
+                let tab = self.pane().tab_mut();
+                tab.move_cursor(tab.cursor.unwrap_or(0));
+            }
+            return;
+        }
+
+        if space(ctx) {
+            self.actions.push(Action::Look);
+        }
+        let shift = ctx.input(|i| i.modifiers.shift);
+        for (key, action) in [
+            (Key::F2, Action::Rename),
+            (Key::Delete, Action::Recycle),
+        ] {
+            if pressed(none, key) {
+                self.actions.push(action);
+            }
+        }
+        if pressed(ctrl, Key::Z) {
+            self.actions.push(Action::Undo);
+        }
+        if pressed(ctrl, Key::A) {
+            self.pane().tab_mut().mark_all();
+        }
+        ctx.input_mut(|i| {
+            i.events.retain(|event| {
+                self.actions.push(match event {
+                    Event::Copy => Action::Clip { cut: false },
+                    // Shift+Delete приходит как «Вырезать». Насовсем не удаляем, только в корзину.
+                    Event::Cut if shift => Action::Recycle,
+                    Event::Cut => Action::Clip { cut: true },
+                    Event::Paste(_) => Action::Paste,
+                    _ => return true,
+                });
+                false
+            });
+        });
+
+        let page = self.page;
+        let tab = self.pane().tab_mut();
+        let at = tab.cursor;
+        for (key, to) in [
+            (Key::ArrowDown, at.map_or(0, |at| at + 1)),
+            (Key::ArrowUp, at.unwrap_or(1).saturating_sub(1)),
+            (Key::PageDown, at.unwrap_or(0) + page),
+            (Key::PageUp, at.unwrap_or(0).saturating_sub(page)),
+            (Key::Home, 0),
+            (Key::End, usize::MAX),
+        ] {
+            if pressed(none, key) {
+                if shift { tab.extend_to(to) } else { tab.move_cursor(to) }
+            }
+        }
+        if pressed(none, Key::Backspace) {
+            self.pane().go_up(ctx);
+        }
+        if pressed(none, Key::Escape) {
+            self.pane().set_filter("");
+            self.pane().tab_mut().marks.clear();
+            self.message = None;
+        }
+        if pressed(none, Key::Enter) {
+            let n = self.active;
+            let tab = self.panes[n].tab();
+            if let Some(entry) = tab.selected() {
+                self.actions.push(Action::Enter(n, tab.path.join(&entry.name)));
+            }
+        }
+        // Поиск начинается с первой набранной буквы. Пробел оставлен для просмотра.
+        let typed = ctx.input_mut(|i| {
+            let mut typed = String::new();
+            i.events.retain(|event| match event {
+                Event::Text(text) if !text.starts_with(' ') => {
+                    typed += text;
+                    false
+                }
+                _ => true,
+            });
+            typed
+        });
+        if !typed.is_empty() {
+            self.omni = self.pane().tab().filter.clone() + &typed;
+            self.apply_omni();
+            self.focus_omni(ctx, false);
+        }
+    }
+
+    fn preview_keys(&mut self, ctx: &egui::Context) {
+        let pressed = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+        if space(ctx) || pressed(Key::Escape) {
+            self.preview = None;
+        }
+        for (key, ask) in [
+            (Key::ArrowUp, Ask::Previous),
+            (Key::ArrowLeft, Ask::Previous),
+            (Key::ArrowDown, Ask::Next),
+            (Key::ArrowRight, Ask::Next),
+            (Key::Enter, Ask::Open),
+        ] {
+            if pressed(key) {
+                self.answer(ask);
+            }
+        }
+        for (key, pages) in [(Key::PageDown, 1.0), (Key::PageUp, -1.0), (Key::Home, -1e6), (Key::End, 1e6)] {
+            if pressed(key)
+                && let Some(preview) = &mut self.preview
+            {
+                preview.pages = pages;
+            }
+        }
+        if pressed(Key::Delete) {
+            self.actions.push(Action::Recycle);
+        }
+        // Остальное набранное не должно незаметно попасть в поиск под просмотром.
+        ctx.input_mut(|i| {
+            i.events.retain(|e| !matches!(e, Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut));
+        });
+    }
+
+    fn answer(&mut self, ask: Ask) {
+        let n = self.active;
+        let tab = self.panes[n].tab_mut();
+        match ask {
+            Ask::Close => self.preview = None,
+            Ask::Previous => tab.move_cursor(tab.cursor.unwrap_or(0).saturating_sub(1)),
+            Ask::Next => tab.move_cursor(tab.cursor.map_or(0, |at| at + 1)),
+            Ask::Open => {
+                if let Some(entry) = tab.selected() {
+                    self.actions.push(Action::Enter(n, tab.path.join(&entry.name)));
+                }
+                self.preview = None;
+            }
+        }
+    }
+
+    fn preview_ui(&mut self, ctx: &egui::Context, rect: Rect) {
+        let Some(mut preview) = self.preview.take() else { return };
+        let tab = self.panes[self.active].tab();
+        let Some((entry, at)) = tab.selected().zip(tab.cursor) else {
+            // Пока список обновляется, выделение может на миг пропасть.
+            self.preview = tab.listing.is_reading().then_some(preview);
+            return;
+        };
+        let file = File {
+            path: tab.path.join(&entry.name),
+            bytes: entry.size,
+            modified: entry.modified,
+            is_dir: entry.is_dir,
+            in_cloud: entry.in_cloud,
+        };
+        let size = size_text(entry);
+        let date = format::date(entry.modified, self.now);
+        let details = if size.is_empty() { date } else { format!("{size} · {date}") };
+        let place = (at, tab.listing.shown.len());
+        let about = About { name: entry.text.to_string(), details, place };
+        let ask = preview.ui(ctx, rect, file, &about);
+        self.preview = Some(preview);
+        if let Some(ask) = ask {
+            self.answer(ask);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Набранный текст — путь, если похож на него, иначе поиск по этой папке.
+    fn apply_omni(&mut self) {
+        let text = self.omni.trim();
+        let filter = if looks_like_path(text) { String::new() } else { text.to_owned() };
+        self.pane().set_filter(&filter);
+    }
+
+    fn submit(&mut self, ctx: &egui::Context) {
+        let text = self.omni.trim().trim_matches('"').to_owned();
+        self.leave_omni(ctx);
+        self.message = None;
+        if !looks_like_path(&text) {
+            // Файл не запускается сразу: сначала видно, что именно нашлось.
+            let tab = self.pane().tab_mut();
+            tab.move_cursor(tab.cursor.unwrap_or(0));
+            return;
+        }
+        let (path, select) = resolve(&text, &self.pane().tab().path);
+        if select.is_some() || path != self.pane().tab().path {
+            self.pane().go(ctx, path, select);
+        }
+    }
+
+    /// Полоса вместо заголовка Windows: за свободное место окно перетаскивается.
+    fn top(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let all = ui.max_rect();
+        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        // Под остальным: кнопки и строка пути забирают щелчки первыми.
+        let empty = ui.interact(all, ui.scope_id().with("drag"), Sense::click_and_drag());
+        if empty.double_clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        } else if empty.drag_started_by(PointerButton::Primary) {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+
+        let y = all.center().y;
+        let mark = Rect::from_center_size(Pos2::new(all.left() + 27.0, y), Vec2::new(18.0, 14.0));
+        folder_mark(ui, mark);
+        let at = Pos2::new(all.left() + 45.0, y);
+        text(ui, at, all.left() + SIDE, "Проводник", 14.5, ui.visuals().text_color());
+
+        let mut right = all.right();
+        for (what, hint) in
+            [(Sign::Close, "Закрыть"), (Sign::Maximize(maximized), "Развернуть"), (Sign::Minimize, "Свернуть")]
+        {
+            let rect = Rect::from_x_y_ranges(right - WINDOW_BUTTON..=right, all.y_range());
+            right -= WINDOW_BUTTON;
+            let hint = if maximized && hint == "Развернуть" { "Вернуть размер" } else { hint };
+            if window_button(ui, rect, what, hint).clicked() {
+                ctx.send_viewport_cmd(match what {
+                    Sign::Close => ViewportCommand::Close,
+                    Sign::Maximize(on) => ViewportCommand::Maximized(!on),
+                    Sign::Minimize => ViewportCommand::Minimized(true),
+                });
+            }
+        }
+
+        let tools = Rect::from_x_y_ranges(all.left() + SIDE..=right - 14.0, all.y_range());
+        let mut ui = area(ui, tools, "tools");
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let tab = self.panes[self.active].tab();
+            let up = tab.path.parent().is_some();
+            let (back, forward) = (tab.can_go(true), tab.can_go(false));
+            if tool(ui, back, false, glyph::BACK, "Назад (Alt+←)").clicked() {
+                self.pane().go_history(&ctx, true);
+            }
+            if tool(ui, forward, false, glyph::FORWARD, "Вперёд (Alt+→)").clicked() {
+                self.pane().go_history(&ctx, false);
+            }
+            if tool(ui, up, false, glyph::UP, "На уровень выше (Backspace)").clicked() {
+                self.pane().go_up(&ctx);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let two = tool(ui, true, self.two, "", "Две панели");
+                two_panes_sign(ui, two.rect.center(), self.two);
+                if two.clicked() {
+                    self.two = !self.two;
+                }
+                let pane = &mut self.panes[self.active];
+                let hint = "Показывать скрытые файлы (Ctrl+H)";
+                if tool(ui, true, pane.view.hidden, glyph::EYE, hint).clicked() {
+                    pane.view.hidden = !pane.view.hidden;
+                    pane.arrange_all();
+                }
+                ui.add_space(4.0);
+                self.omni_ui(ui);
+            });
+        });
+    }
+
+    fn omni_ui(&mut self, ui: &mut Ui) {
+        let tab = self.panes[self.active].tab();
+        let filtered = !tab.filter.is_empty();
+        if !self.typing {
+            self.omni = match tab.filter.as_str() {
+                "" => tab.path.display().to_string(),
+                filter => filter.to_owned(),
+            };
+        }
+        let size = Vec2::new(ui.available_width(), 34.0);
+        let (rect, field) = ui.allocate_exact_size(size, Sense::click());
+        let editing = self.typing || filtered;
+        let border = match (editing, field.hovered()) {
+            (true, _) => ACCENT,
+            (false, true) => ui.visuals().weak_text_color().gamma_multiply(0.6),
+            _ => ui.visuals().window_stroke.color,
+        };
+        let fill = ui.visuals().extreme_bg_color;
+        ui.painter().rect(rect, 9.0, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        if !editing {
+            return self.crumbs(ui, rect, field);
+        }
+        let weak = ui.visuals().weak_text_color();
+        sign(ui, Pos2::new(rect.left() + 18.0, rect.center().y), glyph::SEARCH, 13.0, weak);
+        let mut inner = rect.shrink2(Vec2::new(0.0, 6.0));
+        inner.min.x += 32.0;
+        inner.max.x -= 34.0;
+        if filtered {
+            let cross = Rect::from_center_size(Pos2::new(rect.right() - 18.0, rect.center().y), Vec2::splat(24.0));
+            let clear = ui.interact(cross, ui.scope_id().with("clear"), Sense::click());
+            pill(ui, cross, &clear, false);
+            sign(ui, cross.center(), glyph::CLEAR, 11.0, weak);
+            if clear.on_hover_text("Показать всё (Esc)").clicked() {
+                self.pane().set_filter("");
+                self.leave_omni(ui.ctx());
+                return;
+            }
+        }
+        let edit = TextEdit::singleline(&mut self.omni)
+            .id(Self::omni_id())
+            .hint_text("Путь или поиск в этой папке")
+            .frame(egui::Frame::NONE)
+            .align(Align2::LEFT_CENTER)
+            .desired_width(f32::INFINITY);
+        let response = ui.put(inner, edit);
+        if response.changed() {
+            self.typing = true;
+            self.apply_omni();
+        } else if response.gained_focus() && !self.typing {
+            self.focus_omni(ui.ctx(), true);
+        } else if response.lost_focus() {
+            self.typing = false;
+        }
+    }
+
+    /// Путь по частям: щелчок по части открывает её, по пустому месту — даёт ввести свой.
+    fn crumbs(&mut self, ui: &mut Ui, rect: Rect, field: Response) {
+        const STEP: f32 = 16.0;
+        let font = FontId::proportional(13.5);
+        let path = self.panes[self.active].tab().path.clone();
+        let mut left = rect.width() - 90.0;
+        let mut parts = Vec::new();
+        for (i, part) in path.ancestors().enumerate() {
+            let name = name_of(part);
+            let width = ui.painter().layout_no_wrap(name.clone(), font.clone(), ACCENT).size().x + 14.0;
+            // Последняя папка видна всегда, остальные — сколько поместится.
+            if i > 0 && width + STEP > left {
+                break;
+            }
+            left -= width + STEP;
+            parts.push((part, name, width));
+        }
+        let visuals = ui.visuals();
+        let (strong, weak) = (visuals.text_color(), visuals.weak_text_color());
+        let (mut x, y) = (rect.left() + 6.0, rect.center().y);
+        if parts.last().is_some_and(|(part, ..)| part.parent().is_some()) {
+            text(ui, Pos2::new(x + 6.0, y), x + 24.0, "…", 13.5, weak);
+            x += 22.0;
+        }
+        let mut edit = field.clicked();
+        for (i, (part, name, width)) in parts.iter().enumerate().rev() {
+            let right = (x + width).min(rect.right() - 34.0);
+            let at = Rect::from_x_y_ranges(x..=right, rect.shrink(5.0).y_range());
+            let response = ui.interact(at, ui.scope_id().with(("crumb", i)), Sense::click());
+            if response.hovered() {
+                ui.painter().rect_filled(at, 6.0, soft(ui.visuals(), true));
+            }
+            let color = if i == 0 || response.hovered() { strong } else { weak };
+            text(ui, Pos2::new(x + 7.0, y), right, name, 13.5, color);
+            if i > 0 {
+                sign(ui, Pos2::new(right + STEP / 2.0, y), glyph::NEXT, 8.0, weak);
+            }
+            x = right + STEP;
+            if response.middle_clicked() {
+                self.actions.push(Action::NewTab(self.active, part.to_path_buf()));
+            } else if response.clicked() && i > 0 {
+                self.actions.push(Action::Go(part.to_path_buf()));
+            }
+            edit |= response.clicked() && i == 0;
+        }
+        sign(ui, Pos2::new(rect.right() - 18.0, y), glyph::SEARCH, 13.0, weak);
+        if edit {
+            self.focus_omni(ui.ctx(), true);
+        }
+        field.on_hover_text("Ввести путь (Ctrl+L). Для поиска в папке просто начните печатать");
+    }
+
+    fn side(&mut self, ui: &mut Ui) {
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let here = self.panes[self.active].tab().path.clone();
+            side_title(ui, "Места");
+            let mut chosen = Vec::new();
+            for place in &self.places {
+                let icon = self.icons.get(&IconId::Own(place.path.clone())).map(|t| t.id());
+                chosen.push((side_row(ui, place.title, icon, here == place.path, None), &place.path));
+            }
+            ui.add_space(10.0);
+            side_title(ui, "Диски");
+            for drive in &self.drives.list {
+                let icon = self.icons.get(&IconId::Own(drive.root.clone())).map(|t| t.id());
+                let row = side_row(ui, &drive.title, icon, here == drive.root, Some(drive.space));
+                chosen.push((row, &drive.root));
+            }
+            for (response, path) in chosen {
+                if response.clicked() {
+                    self.actions.push(Action::Go(path.clone()));
+                }
+                if response.middle_clicked() {
+                    self.actions.push(Action::NewTab(self.active, path.clone()));
+                }
+                folder_menu(&response, &mut self.actions, self.active, path, None);
+            }
+        });
+    }
+
+    fn pane_ui(&mut self, ui: &mut Ui, n: usize) {
+        let rect = ui.max_rect();
+        if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p)))
+            && !egui::Popup::is_any_open(ui.ctx())
+            && self.preview.is_none()
+        {
+            self.active = n;
+        }
+        let current = self.two && self.active == n;
+        let border = if current { ACCENT.gamma_multiply(0.75) } else { ui.visuals().window_stroke.color };
+        let fill = ui.visuals().window_fill;
+        ui.painter().rect(rect, 11.0, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        let (tabs, rest) = rect.split_top_bottom_at_y(rect.top() + TABS);
+        let (head, rest) = rest.split_top_bottom_at_y(rest.top() + ROW);
+        let (list, footer) = rest.split_top_bottom_at_y(rest.bottom() - FOOTER);
+        self.tabs_ui(&mut area(ui, tabs.shrink2(Vec2::new(7.0, 6.0)), "tabs"), n);
+        self.head_ui(&mut area(ui, head, "head"), n);
+        self.list_ui(&mut area(ui, list, "list"), n);
+        self.footer_ui(ui, footer.shrink2(Vec2::new(14.0, 0.0)), n);
+    }
+
+    fn tabs_ui(&mut self, ui: &mut Ui, n: usize) {
+        let rect = ui.max_rect();
+        let pane = &mut self.panes[n];
+        let count = pane.tabs.len() as f32;
+        let width = ((rect.width() - 30.0) / count).min(170.0);
+        let mut select = None;
+        for (i, tab) in pane.tabs.iter().enumerate() {
+            let min = Pos2::new(rect.left() + width * i as f32, rect.top());
+            let at = Rect::from_min_size(min, Vec2::new(width - 3.0, rect.height()));
+            let response = ui.interact(at, ui.scope_id().with(tab.id), Sense::click());
+            let current = i == pane.current;
+            let visuals = ui.visuals();
+            if current || response.hovered() {
+                let fill = soft(visuals, current);
+                ui.painter().rect_filled(at, 7.0, fill);
+            }
+            let color = if current { visuals.text_color() } else { visuals.weak_text_color() };
+            let cross = Rect::from_center_size(Pos2::new(at.right() - 13.0, at.center().y), Vec2::splat(18.0));
+            let closable = count > 1.0 && width > 50.0 && (current || response.hovered());
+            let right = if closable { cross.left() - 2.0 } else { at.right() - 8.0 };
+            text(ui, Pos2::new(at.left() + 9.0, at.center().y), right, &tab.title(), 13.5, color);
+            let mut close = response.middle_clicked();
+            if closable {
+                let button = ui.interact(cross, ui.scope_id().with((tab.id, "x")), Sense::click());
+                if button.hovered() {
+                    ui.painter().rect_filled(cross, 4.0, ui.visuals().widgets.hovered.bg_fill);
+                }
+                for side in [-1.0, 1.0] {
+                    let arm = Vec2::new(3.5, 3.5 * side);
+                    let line = [cross.center() - arm, cross.center() + arm];
+                    ui.painter().line_segment(line, Stroke::new(1.2, color));
+                }
+                close |= button.clicked();
+            }
+            if close {
+                self.actions.push(Action::CloseTab(n, i));
+            } else if response.clicked() {
+                select = Some(i);
+            }
+            if !response.context_menu_opened() {
+                response.on_hover_text(tab.path.display().to_string());
+            }
+        }
+        if let Some(i) = select {
+            pane.current = i;
+        }
+        let min = Pos2::new(rect.left() + width * count, rect.top());
+        let plus = Rect::from_min_size(min, Vec2::new(26.0, rect.height()));
+        let response = ui.interact(plus, ui.scope_id().with("plus"), Sense::click());
+        let color = ui.visuals().text_color();
+        if response.hovered() {
+            ui.painter().rect_filled(plus, 7.0, soft(ui.visuals(), false));
+        }
+        for arm in [Vec2::new(5.0, 0.0), Vec2::new(0.0, 5.0)] {
+            ui.painter().line_segment([plus.center() - arm, plus.center() + arm], Stroke::new(1.2, color));
+        }
+        if response.on_hover_text("Новая вкладка (Ctrl+T)").clicked() {
+            self.actions.push(Action::NewTab(n, self.panes[n].tab().path.clone()));
+        }
+    }
+
+    fn head_ui(&mut self, ui: &mut Ui, n: usize) {
+        let columns = Columns::new(ui.max_rect());
+        let view = self.panes[n].view;
+        let mut chosen = None;
+        for (sort, title, range, right) in [
+            (SortBy::Name, "Имя", Some((columns.name.0 - 24.0, columns.name.1)), false),
+            (SortBy::Size, "Размер", Some(columns.size), true),
+            (SortBy::Modified, "Изменён", columns.date, true),
+        ] {
+            let Some(range) = range else { continue };
+            let rect = Rect::from_x_y_ranges(range.0..=range.1, ui.max_rect().y_range());
+            let response = ui.interact(rect, ui.scope_id().with(title), Sense::click());
+            let color = match response.hovered() {
+                true => ui.visuals().text_color(),
+                false => ui.visuals().weak_text_color(),
+            };
+            let font = FontId::proportional(12.5);
+            let (at, align) = match right {
+                true => (rect.right_center(), Align2::RIGHT_CENTER),
+                false => (rect.left_center(), Align2::LEFT_CENTER),
+            };
+            let drawn = ui.painter().text(at, align, title, font, color);
+            if view.sort == sort {
+                let x = if right { drawn.left() - 9.0 } else { drawn.right() + 9.0 };
+                let tip = if view.descending { 2.5 } else { -2.5 };
+                let point = |dx: f32, dy: f32| Pos2::new(x + dx, rect.center().y + dy);
+                let points = vec![point(-4.0, -tip), point(4.0, -tip), point(0.0, tip)];
+                ui.painter().add(Shape::convex_polygon(points, color, Stroke::NONE));
+            }
+            if response.clicked() {
+                chosen = Some(sort);
+            }
+        }
+        if let Some(sort) = chosen {
+            self.panes[n].sort_by(sort);
+        }
+    }
+
+    fn list_ui(&mut self, ui: &mut Ui, n: usize) {
+        let rect = ui.max_rect();
+        let tab = self.panes[n].tab();
+        let count = tab.listing.shown.len();
+        if let Some(note) = note(tab) {
+            let color = if tab.listing.error.is_some() { ERROR } else { ui.visuals().weak_text_color() };
+            let at = rect.center_top() + Vec2::new(0.0, (rect.height() * 0.4).min(200.0));
+            let above = at - Vec2::new(0.0, 42.0);
+            let what = match (&tab.listing.error, tab.filter.is_empty()) {
+                (Some(_), _) => glyph::WARNING,
+                (_, false) => glyph::SEARCH,
+                _ => glyph::FOLDER,
+            };
+            sign(ui, above, what, 38.0, color.gamma_multiply(0.5));
+            ui.painter().text(at, Align2::CENTER_CENTER, note, FontId::proportional(14.0), color);
+        }
+        // Под строками: щелчок по пустому месту снимает выделение.
+        let empty = ui.interact(rect, ui.scope_id().with("empty"), Sense::click());
+        if empty.clicked() {
+            self.panes[n].tab_mut().unselect();
+        }
+        empty.context_menu(|ui| {
+            if ui.button("Вставить").clicked() {
+                self.actions.push(Action::Paste);
+            }
+        });
+        let tab = self.panes[n].tab();
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let page = (rect.height() / ROW).floor().max(1.0);
+        if self.active == n {
+            self.page = page as usize;
+        }
+        let area_id = ("rows", tab.id);
+        let mut area = ScrollArea::vertical().id_salt(area_id).auto_shrink(false).animated(false);
+        let id = ui.scope_id().with(("offset", tab.id));
+        let offset: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+        if tab.reveal {
+            let top = tab.cursor.unwrap_or(0) as f32 * ROW;
+            let lowest = (top + ROW - rect.height()).max(0.0);
+            // Новая папка: выделенная строка сразу посередине, иначе сдвигаем не больше нужного.
+            let to = match tab.to_top {
+                true if top + ROW > rect.height() => (top - rect.height() / 2.0).max(0.0),
+                true => 0.0,
+                false => offset.clamp(lowest, top.max(lowest)),
+            };
+            area = area.vertical_scroll_offset(to);
+        } else if tab.to_top {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        let shown = tab.listing.shown.iter().map(|&i| tab.listing.entries[i as usize].size);
+        let largest = shown.max().unwrap_or(0);
+        let output = area.show_rows(ui, ROW, count, |ui, rows| {
+            for row in rows {
+                self.row_ui(ui, n, row, largest);
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(id, output.state.clamped_offset().y));
+        let tab = self.panes[n].tab_mut();
+        // Пока папка читается, выделяемый файл может ещё не найтись.
+        tab.reveal = false;
+        tab.to_top = false;
+    }
+
+    fn row_ui(&mut self, ui: &mut Ui, n: usize, row: usize, largest: u64) {
+        let width = ui.available_width();
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW), Sense::click());
+        let tab = self.panes[n].tab();
+        let Some(entry) = tab.entry(row) else { return };
+        let visuals = ui.visuals();
+        let selected = tab.is_selected(row);
+        let fill = match (selected, response.hovered()) {
+            (true, _) if self.active == n => Some(ACCENT.gamma_multiply(0.28)),
+            (true, _) => Some(soft(visuals, true)),
+            (false, true) => Some(soft(visuals, false)),
+            _ => None,
+        };
+        let back = rect.shrink2(Vec2::new(6.0, 1.0));
+        if let Some(fill) = fill {
+            ui.painter().rect_filled(back, 7.0, fill);
+        }
+        let columns = Columns::new(rect);
+        let weak = visuals.weak_text_color();
+        let color = if entry.hidden { weak } else { visuals.text_color() };
+        if let Some(icon) = self.icons.get(&IconId::of(entry, &tab.path)) {
+            draw_icon(ui, icon.id(), Pos2::new(columns.name.0 - 16.0, rect.center().y));
+        }
+        let y = rect.center().y;
+        let renaming = self.rename.as_ref().is_some_and(|rename| {
+            rename.tab == tab.id && rename.pane == n && rename.folder == tab.path && rename.name == entry.name
+        });
+        if !renaming {
+            text(ui, Pos2::new(columns.name.0, y), columns.name.1, &entry.text, 14.0, color);
+        }
+        let right = |x: f32, text: String| {
+            let font = FontId::proportional(12.5);
+            ui.painter().text(Pos2::new(x, y), Align2::RIGHT_CENTER, text, font, weak);
+        };
+        right(columns.size.1, size_text(entry));
+        // Доля от самого большого в списке: сразу видно, что занимает место.
+        let whole = columns.size.1 - columns.size.0;
+        let part = whole * (entry.size as f64 / largest.max(1) as f64) as f32;
+        // Полоска короче двух точек похожа на соринку.
+        if part >= 2.0 {
+            let bar = Rect::from_min_max(
+                Pos2::new(columns.size.1 - part, rect.bottom() - 5.0),
+                Pos2::new(columns.size.1, rect.bottom() - 3.0),
+            );
+            ui.painter().rect_filled(bar, 1.0, ACCENT.gamma_multiply(0.8));
+        }
+        if let Some((_, end)) = columns.date {
+            right(end, format::date(entry.modified, self.now));
+        }
+
+        let path = tab.path.join(&entry.name);
+        let is_dir = entry.is_dir;
+        if response.double_clicked() {
+            self.actions.push(Action::Enter(n, path.clone()));
+        }
+        if response.middle_clicked() && is_dir {
+            self.actions.push(Action::NewTab(n, path.clone()));
+        }
+        let one = tab.marks.len() <= 1;
+        if is_dir {
+            folder_menu(&response, &mut self.actions, n, &path, Some(one));
+        } else {
+            response.context_menu(|ui| {
+                if ui.button("Открыть").clicked() {
+                    self.actions.push(Action::Enter(n, path.clone()));
+                }
+                common_menu(ui, &mut self.actions, &path, Some(one));
+            });
+        }
+        if response.clicked() || response.secondary_clicked() || response.middle_clicked() {
+            self.active = n;
+            // Щёлкнутая строка и так видна, прокручивать не нужно.
+            let modifiers = ui.input(|i| i.modifiers);
+            let tab = self.panes[n].tab_mut();
+            if response.secondary_clicked() && tab.is_selected(row) {
+                // Меню относится ко всему выделенному.
+            } else if modifiers.shift {
+                tab.extend_to(row);
+            } else if modifiers.ctrl {
+                tab.toggle(row);
+            } else {
+                tab.move_cursor(row);
+            }
+            tab.reveal = false;
+        }
+        if renaming {
+            let field = Rect::from_x_y_ranges(columns.name.0 - 5.0..=columns.name.1, rect.shrink(1.0).y_range());
+            self.rename_ui(ui, field);
+        }
+    }
+
+    fn rename_ui(&mut self, ui: &mut Ui, rect: Rect) {
+        let Some(rename) = &mut self.rename else { return };
+        let id = Id::unique("rename");
+        rename.drawn = true;
+        if std::mem::take(&mut rename.fresh) {
+            // Расширение обычно оставляют, поэтому выделено только имя.
+            let path = Path::new(&rename.text);
+            let stem = match rename.folder.join(&rename.name).is_dir() {
+                true => rename.text.chars().count(),
+                false => path.file_stem().map_or(0, |stem| stem.to_string_lossy().chars().count()),
+            };
+            let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            let range = CCursorRange::two(CCursor::new(0), CCursor::new(stem));
+            state.cursor.set_char_range(Some(range));
+            TextEdit::store_state(ui.ctx(), id, state);
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        let edit = TextEdit::singleline(&mut rename.text).id(id).margin(Vec2::new(5.0, 2.0));
+        if ui.put(rect, edit).lost_focus() {
+            self.commit_rename(false);
+        }
+    }
+
+    fn bar(&mut self, ui: &mut Ui) {
+        let any = self.panes[self.active].tab().selected().is_some()
+            || !self.panes[self.active].tab().marks.is_empty();
+        let one = self.panes[self.active].tab().marks.len() <= 1;
+        let side = if self.active == 0 { "вправо" } else { "влево" };
+        // В узком окне остаются одни значки, подписи — в подсказках.
+        let short = ui.available_width() < 700.0;
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let mut button = |enabled, glyph, title: &str, hint: &str, action| {
+                let shown = if short { "" } else { title };
+                let hint = if short { &format!("{title}. {hint}") } else { hint };
+                if labelled(ui, enabled, glyph, shown).on_hover_text(hint).clicked() {
+                    self.actions.push(action);
+                }
+            };
+            if self.two {
+                let hint = "Из этой панели в другую. Через буфер: Ctrl+C и Ctrl+V";
+                button(any, glyph::COPY, &format!("Копировать {side}"), hint, Action::ToOther { cut: false });
+                let hint = "Из этой панели в другую. Через буфер: Ctrl+X и Ctrl+V";
+                button(any, glyph::MOVE, &format!("Переместить {side}"), hint, Action::ToOther { cut: true });
+            } else {
+                button(any, glyph::COPY, "Копировать", "Ctrl+C", Action::Clip { cut: false });
+                button(any, glyph::CUT, "Вырезать", "Ctrl+X", Action::Clip { cut: true });
+                button(true, glyph::PASTE, "Вставить", "Ctrl+V", Action::Paste);
+            }
+            button(any && one, glyph::RENAME, "Переименовать", "F2", Action::Rename);
+            button(any, glyph::BIN, "В корзину", "Delete", Action::Recycle);
+            let hint = self.history.last().map_or(String::new(), |(what, _)| format!("Ctrl+Z: {what}"));
+            button(!self.history.is_empty(), glyph::UNDO, "Отменить", &hint, Action::Undo);
+            if self.busy.is_closing() {
+                ui.label("Закончу с файлами и закроюсь");
+            } else if self.busy.is_busy() {
+                ui.label("Работаю с файлами…");
+            }
+        });
+    }
+
+    fn footer_ui(&self, ui: &Ui, rect: Rect, n: usize) {
+        let (mut line, mut color) = (summary(self.panes[n].tab()), ui.visuals().weak_text_color());
+        if let Some(message) = self.message.as_ref().filter(|_| self.active == n) {
+            line = message.text.replace(['\r', '\n'], " ");
+            color = if message.is_error { ERROR } else { ui.visuals().text_color() };
+        }
+        text(ui, rect.left_center(), rect.right(), &line, 12.5, color);
+    }
+}
+
+struct Columns {
+    name: (f32, f32),
+    size: (f32, f32),
+    /// В узкой панели даты нет: имя важнее.
+    date: Option<(f32, f32)>,
+}
+
+impl Columns {
+    fn new(rect: Rect) -> Self {
+        let right = rect.right() - 14.0;
+        let date = (rect.width() >= 360.0).then_some((right - 104.0, right));
+        let right = if date.is_some() { right - 112.0 } else { right };
+        Self { name: (rect.left() + 38.0, right - 84.0), size: (right - 74.0, right), date }
+    }
+}
+
+pub fn area(ui: &mut Ui, rect: Rect, salt: impl std::hash::Hash + std::fmt::Debug) -> Ui {
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(salt));
+    child.set_clip_rect(rect.expand(2.0).intersect(ui.clip_rect()));
+    child
+}
+
+/// Всё окно, кроме верхней полосы: её кнопки работают и во время просмотра.
+fn rest_of(all: Rect) -> Rect {
+    all.with_min_y(all.top() + TOP)
+}
+
+/// Нажат ли пробел. Удержание не считается, иначе просмотр замигал бы.
+fn space(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| {
+        let mut pressed = false;
+        i.events.retain(|event| match event {
+            Event::Key { key: Key::Space, pressed: true, repeat, modifiers, .. } if modifiers.is_none() => {
+                pressed |= !repeat;
+                false
+            }
+            Event::Text(text) => text != " ",
+            _ => true,
+        });
+        pressed
+    })
+}
+
+/// Подложка выбранного или того, что под мышью: заметна и в светлой, и в тёмной теме.
+fn soft(visuals: &egui::Visuals, strong: bool) -> Color32 {
+    visuals.text_color().gamma_multiply(if strong { 0.13 } else { 0.06 })
+}
+
+/// Одна строка текста по центру высоты; что не помещается, заменяется многоточием.
+pub fn text(ui: &Ui, left: Pos2, right: f32, text: &str, size: f32, color: Color32) {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), FontId::proportional(size), color);
+    job.wrap = TextWrapping::truncate_at_width((right - left.x).max(0.0));
+    let galley = ui.painter().layout_job(job);
+    let at = Pos2::new(left.x, left.y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, color);
+}
+
+fn draw_icon(ui: &Ui, texture: egui::TextureId, center: Pos2) {
+    // Ровно по точкам экрана, иначе значок замылится.
+    let scale = ui.ctx().pixels_per_point();
+    let min = center - Vec2::splat(icons::SIZE / 2.0);
+    let min = Pos2::new((min.x * scale).round() / scale, (min.y * scale).round() / scale);
+    let side = (icons::SIZE * scale).round() / scale;
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    ui.painter().image(texture, Rect::from_min_size(min, Vec2::splat(side)), uv, Color32::WHITE);
+}
+
+/// Значок из шрифта, серединой в точке.
+pub fn sign(ui: &Ui, center: Pos2, glyph: &str, size: f32, color: Color32) {
+    ui.painter().text(center, Align2::CENTER_CENTER, glyph, FontId::proportional(size), color);
+}
+
+/// Подложка кнопки: плавно появляется под мышью.
+fn pill(ui: &Ui, rect: Rect, response: &Response, on: bool) {
+    let shown = ui.ctx().animate_bool(response.id, response.hovered());
+    if on {
+        ui.painter().rect_filled(rect, 8.0, ACCENT.gamma_multiply(0.22));
+    }
+    if shown > 0.0 {
+        let press = if response.is_pointer_button_down_on() { 0.16 } else { 0.09 };
+        ui.painter().rect_filled(rect, 8.0, ui.visuals().text_color().gamma_multiply(press * shown));
+    }
+}
+
+fn faded(visuals: &egui::Visuals, enabled: bool) -> Color32 {
+    if enabled { visuals.text_color() } else { visuals.weak_text_color().gamma_multiply(0.45) }
+}
+
+/// Квадратная кнопка со значком. `on` — включённый переключатель.
+pub fn tool(ui: &mut Ui, enabled: bool, on: bool, glyph: &str, hint: &str) -> Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), sense);
+    if enabled {
+        pill(ui, rect, &response, on);
+    }
+    let color = if on { ACCENT } else { faded(ui.visuals(), enabled) };
+    sign(ui, rect.center(), glyph, 15.0, color);
+    response.on_hover_text(hint)
+}
+
+/// Кнопка нижней полосы: значок и подпись.
+fn labelled(ui: &mut Ui, enabled: bool, glyph: &str, title: &str) -> Response {
+    let color = faded(ui.visuals(), enabled);
+    let label = ui.painter().layout_no_wrap(title.to_owned(), FontId::proportional(13.5), color);
+    let width = if title.is_empty() { 36.0 } else { label.size().x + 46.0 };
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), sense);
+    let visuals = ui.visuals();
+    let border = Stroke::new(1.0, visuals.window_stroke.color);
+    ui.painter().rect(rect, 8.0, visuals.window_fill, border, StrokeKind::Inside);
+    if enabled {
+        pill(ui, rect, &response, false);
+    }
+    let y = rect.center().y;
+    sign(ui, Pos2::new(rect.left() + 18.0, y), glyph, 14.0, if enabled { ACCENT } else { color });
+    if !title.is_empty() {
+        ui.painter().galley(Pos2::new(rect.left() + 33.0, y - label.size().y / 2.0), label, color);
+    }
+    response
+}
+
+/// Значок программы слева вверху.
+fn folder_mark(ui: &Ui, rect: Rect) {
+    let tab = Rect::from_min_size(rect.min - Vec2::new(0.0, 2.0), Vec2::new(8.0, 6.0));
+    ui.painter().rect_filled(tab, 2.0, ACCENT.gamma_multiply(0.7));
+    ui.painter().rect_filled(rect, 3.0, ACCENT);
+}
+
+/// Две панели рядом; включённые закрашены.
+fn two_panes_sign(ui: &Ui, center: Pos2, on: bool) {
+    let color = if on { ACCENT } else { ui.visuals().text_color() };
+    let fill = if on { ACCENT.gamma_multiply(0.35) } else { Color32::TRANSPARENT };
+    for x in [-4.5, 4.5] {
+        let half = Rect::from_center_size(center + Vec2::new(x, 0.0), Vec2::new(7.0, 13.0));
+        ui.painter().rect(half, 2.0, fill, Stroke::new(1.2, color), StrokeKind::Middle);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sign {
+    Minimize,
+    /// Внутри — развёрнуто ли окно сейчас.
+    Maximize(bool),
+    Close,
+}
+
+/// Кнопка окна. Щелчок ловит вся её клетка до края экрана, видна только середина.
+fn window_button(ui: &Ui, rect: Rect, what: Sign, hint: &str) -> Response {
+    let name = match what {
+        Sign::Minimize => "minimize",
+        Sign::Maximize(_) => "maximize",
+        Sign::Close => "close",
+    };
+    let response = ui.interact(rect, ui.scope_id().with(name), Sense::click());
+    let back = Rect::from_center_size(rect.center(), Vec2::new(34.0, 30.0));
+    let mut color = ui.visuals().text_color();
+    if what == Sign::Close {
+        let shown = ui.ctx().animate_bool(response.id, response.hovered());
+        let red = if response.is_pointer_button_down_on() { ERROR.gamma_multiply(0.8) } else { ERROR };
+        ui.painter().rect_filled(back, 8.0, red.gamma_multiply(shown));
+        color = color.lerp_to_gamma(Color32::WHITE, shown);
+    } else {
+        pill(ui, back, &response, false);
+    }
+    let (c, stroke) = (rect.center(), Stroke::new(1.4, color));
+    let painter = ui.painter();
+    let square = |shift: Vec2, side: f32| Rect::from_center_size(c + shift, Vec2::splat(side));
+    match what {
+        Sign::Minimize => _ = painter.hline(c.x - 5.0..=c.x + 5.0, c.y, stroke),
+        Sign::Maximize(false) => {
+            painter.rect_stroke(square(Vec2::ZERO, 10.0), 2.5, stroke, StrokeKind::Middle);
+        }
+        Sign::Maximize(true) => {
+            painter.rect_stroke(square(Vec2::new(-1.5, 1.5), 8.0), 2.0, stroke, StrokeKind::Middle);
+            // От заднего окна виден только уголок.
+            let corner = [Vec2::new(-1.5, -5.5), Vec2::new(5.5, -5.5), Vec2::new(5.5, 1.5)];
+            painter.add(Shape::line(corner.map(|d| c + d).to_vec(), stroke));
+        }
+        Sign::Close => {
+            for side in [-1.0, 1.0] {
+                let arm = Vec2::new(4.8, 4.8 * side);
+                painter.line_segment([c - arm, c + arm], stroke);
+            }
+        }
+    }
+    response.on_hover_text(hint)
+}
+
+fn side_title(ui: &mut Ui, title: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+    let at = Pos2::new(rect.left() + 9.0, rect.center().y);
+    text(ui, at, rect.right(), title, 12.0, ui.visuals().weak_text_color());
+}
+
+/// `space`: у дисков внешнее `Some`, внутри — свободно и всего, если диск ответил.
+fn side_row(
+    ui: &mut Ui,
+    title: &str,
+    icon: Option<egui::TextureId>,
+    current: bool,
+    space: Option<Option<(u64, u64)>>,
+) -> Response {
+    let height = if matches!(space, Some(Some(_))) { 50.0 } else { 30.0 };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+    let visuals = ui.visuals();
+    if current || response.hovered() {
+        let fill = soft(visuals, current);
+        ui.painter().rect_filled(rect, 8.0, fill);
+    }
+    if current {
+        let mark = Rect::from_center_size(rect.left_center() + Vec2::new(1.5, 0.0), Vec2::new(3.0, 16.0));
+        ui.painter().rect_filled(mark, 1.5, ACCENT);
+    }
+    let y = rect.top() + 15.0;
+    if let Some(icon) = icon {
+        draw_icon(ui, icon, Pos2::new(rect.left() + 18.0, y));
+    }
+    let left = rect.left() + 34.0;
+    text(ui, Pos2::new(left, y), rect.right() - 6.0, title, 13.5, visuals.text_color());
+    if let Some(Some((free, total))) = space {
+        let bar = Rect::from_min_max(Pos2::new(left, y + 11.0), Pos2::new(rect.right() - 8.0, y + 15.0));
+        ui.painter().rect_filled(bar, 2.0, visuals.widgets.noninteractive.bg_stroke.color);
+        let used = 1.0 - free as f32 / total as f32;
+        let color = if used > 0.92 { ERROR } else { ACCENT };
+        let filled = Rect::from_min_size(bar.min, Vec2::new(bar.width() * used.clamp(0.0, 1.0), 4.0));
+        ui.painter().rect_filled(filled, 2.0, color);
+        let line = format!("свободно {}", format::size(free));
+        text(ui, Pos2::new(left, y + 24.0), rect.right(), &line, 11.5, visuals.weak_text_color());
+    }
+    response
+}
+
+/// `edit` — это строка списка, её можно менять; внутри — выделена ли она одна.
+fn folder_menu(
+    response: &Response,
+    actions: &mut Vec<Action>,
+    n: usize,
+    path: &Path,
+    edit: Option<bool>,
+) {
+    response.context_menu(|ui| {
+        if ui.button("Открыть").clicked() {
+            actions.push(Action::Go(path.to_owned()));
+        }
+        if ui.button("Открыть в новой вкладке").clicked() {
+            actions.push(Action::NewTab(n, path.to_owned()));
+        }
+        if ui.button("Открыть в другой панели").clicked() {
+            actions.push(Action::OtherPane(n, path.to_owned()));
+        }
+        common_menu(ui, actions, path, edit);
+    });
+}
+
+fn common_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path, edit: Option<bool>) {
+    ui.separator();
+    if let Some(one) = edit {
+        if one && ui.button("Просмотр (Пробел)").clicked() {
+            actions.push(Action::Look);
+        }
+        if ui.button("Вырезать").clicked() {
+            actions.push(Action::Clip { cut: true });
+        }
+        if ui.button("Копировать").clicked() {
+            actions.push(Action::Clip { cut: false });
+        }
+        if one && ui.button("Переименовать").clicked() {
+            actions.push(Action::Rename);
+        }
+        if ui.button("В корзину").clicked() {
+            actions.push(Action::Recycle);
+        }
+        ui.separator();
+    }
+    if ui.button("Показать в Проводнике").clicked() {
+        actions.push(Action::ShowInExplorer(path.to_owned()));
+    }
+    if ui.button("Скопировать путь").clicked() {
+        ui.ctx().copy_text(path.display().to_string());
+    }
+}
+
+/// Надпись вместо списка, если показывать нечего.
+fn note(tab: &Tab) -> Option<String> {
+    if let Some(error) = &tab.listing.error {
+        return Some(error.clone());
+    }
+    if !tab.listing.shown.is_empty() {
+        return None;
+    }
+    Some(match (tab.listing.is_reading(), tab.filter.is_empty()) {
+        (true, _) => "Читаю папку…".into(),
+        (false, true) if tab.listing.entries.is_empty() => "Папка пуста".into(),
+        (false, true) => "Здесь только скрытые файлы".into(),
+        (false, false) => "Ничего не найдено".into(),
+    })
+}
+
+/// Размер для колонки: у папки он может быть ещё не посчитан или посчитан не весь.
+fn size_text(entry: &Entry) -> String {
+    let size = format::size(entry.size);
+    match entry.known {
+        _ if !entry.is_dir => size,
+        Known::No => String::new(),
+        Known::Counting if entry.size == 0 => "…".into(),
+        Known::Counting => size + "…",
+        Known::Exact => size,
+        // Внутрь не пустили совсем.
+        Known::AtLeast if entry.size == 0 => "—".into(),
+        Known::AtLeast => format!("от {size}"),
+    }
+}
+
+/// Общий размер; если посчитано не всё, это видно.
+fn total_text<'a>(entries: impl Iterator<Item = &'a Entry>) -> String {
+    let (mut size, mut counting, mut partial) = (0, false, false);
+    for entry in entries {
+        size += entry.size;
+        counting |= entry.is_dir && entry.known == Known::Counting;
+        partial |= entry.is_dir && !entry.is_link && matches!(entry.known, Known::AtLeast | Known::No);
+    }
+    let from = if partial { "от " } else { "" };
+    let more = if counting { ", считаю…" } else { "" };
+    format!("{from}{}{more}", format::size(size))
+}
+
+fn summary(tab: &Tab) -> String {
+    let chosen = tab.selection();
+    if let [entry] = chosen[..] {
+        return match size_text(entry).as_str() {
+            "" | "…" | "—" => entry.text.to_string(),
+            size => format!("{}, {size}", entry.text),
+        };
+    }
+    if !chosen.is_empty() {
+        let total = total_text(chosen.iter().copied());
+        return format!("Выделено: {}, {total}", format::count(chosen.len(), OBJECTS));
+    }
+    let shown = || tab.listing.shown.iter().map(|&i| &tab.listing.entries[i as usize]);
+    let folders = shown().filter(|e| e.is_dir).count();
+    let files = format::count(tab.listing.shown.len() - folders, ["файл", "файла", "файлов"]);
+    let folders = format::count(folders, ["папка", "папки", "папок"]);
+    format!("{folders}, {files}, {}", total_text(shown()))
+}
+
+fn looks_like_path(text: &str) -> bool {
+    text.contains(['\\', '/', ':', '%'])
+}
+
+/// Куда ведёт набранный путь. Если это файл, открывается его папка, а файл выделяется.
+fn resolve(text: &str, here: &Path) -> (PathBuf, Option<OsString>) {
+    let mut text = expand(text).replace('/', "\\");
+    // «D:» без черты для Windows — текущая папка диска, а не его корень.
+    if text.ends_with(':') {
+        text.push('\\');
+    }
+    let path = here.join(text);
+    let path = std::path::absolute(&path).unwrap_or(path);
+    match (path.is_file(), path.parent()) {
+        (true, Some(folder)) => (folder.to_owned(), path.file_name().map(OsString::from)),
+        _ => (path, None),
+    }
+}
+
+/// Подставляет переменные вида `%APPDATA%`; незнакомые остаются как есть.
+fn expand(text: &str) -> String {
+    let mut parts = text.split('%');
+    let mut result = parts.next().unwrap_or_default().to_owned();
+    let mut rest: Vec<&str> = parts.collect();
+    rest.reverse();
+    while let Some(name) = rest.pop() {
+        match std::env::var(name) {
+            Ok(value) if !name.is_empty() && !rest.is_empty() => {
+                result += &value;
+                result += rest.pop().unwrap_or_default();
+            }
+            _ => {
+                result.push('%');
+                result += name;
+            }
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn understands_typed_paths() {
+        let here = Path::new("C:\\Windows");
+        let windir = PathBuf::from(std::env::var("WINDIR").unwrap());
+        assert_eq!(resolve("C:", here), ("C:\\".into(), None));
+        assert_eq!(resolve("%WINDIR%/System32", here), (windir.join("System32"), None));
+        assert_eq!(resolve(".\\System32\\..\\Fonts", here), ("C:\\Windows\\Fonts".into(), None));
+        assert_eq!(resolve("%WINDIR%\\explorer.exe", here), (windir, Some("explorer.exe".into())));
+        assert_eq!(expand("100%"), "100%");
+        assert_eq!(expand("%нет такой%\\x"), "%нет такой%\\x");
+        assert!(!looks_like_path("отчёт 2024"));
+    }
+}

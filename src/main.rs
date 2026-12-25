@@ -1,0 +1,130 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod beat;
+mod folder;
+mod format;
+mod icons;
+mod ops;
+mod pane;
+mod places;
+mod prefs;
+mod preview;
+mod raster;
+mod shell;
+mod shortcut;
+mod sizes;
+#[cfg(test)]
+mod tests;
+mod wheel;
+mod window;
+
+use egui::{Color32, FontId, TextStyle, Theme};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+};
+
+fn main() -> Result<(), winit::error::EventLoopError> {
+    let ctx = egui::Context::default();
+    let file = prefs::path();
+    let saved = file.as_deref().map(prefs::load).unwrap_or_default();
+    // Папки начинают читаться раньше окна, чтобы список был готов к первому кадру.
+    let mut app = app::App::new(&ctx, &saved);
+    let hwnd = app.window.clone();
+    let busy = app.busy.clone();
+    use_windows_font(&ctx);
+    let animate = windows_animates();
+    use_style(&ctx, animate);
+    let size = window::run(
+        window::Settings {
+            title: "Проводник filer",
+            size: saved.size,
+            min_size: prefs::MIN_SIZE,
+            icon: 1,
+            busy,
+            wheel: wheel::Wheel::new(app::ROW * wheel_lines(), animate),
+        },
+        ctx,
+        move |handle| hwnd.store(handle, std::sync::atomic::Ordering::Relaxed),
+        |ui| app.show(ui),
+    )?;
+    if let Some(file) = &file {
+        // Окно уже закрыто, сообщить об ошибке негде; в следующий раз будет обычный вид.
+        let _ = prefs::save(file, &app.prefs(size));
+    }
+    Ok(())
+}
+
+/// Цвета и формы; тема, светлая или тёмная, берётся из Windows.
+fn use_style(ctx: &egui::Context, animate: bool) {
+    let gray = Color32::from_rgb;
+    // Фон окна, карточка, поле ввода, граница, текст, второстепенный текст.
+    let dark = [gray(22, 23, 27), gray(31, 33, 39), gray(14, 15, 18), gray(48, 51, 60), gray(228, 230, 235), gray(158, 163, 175)];
+    let light = [gray(236, 239, 244), gray(255, 255, 255), gray(250, 251, 253), gray(214, 219, 228), gray(28, 31, 38), gray(92, 99, 112)];
+    for (theme, [base, card, field, border, text, weak]) in [(Theme::Dark, dark), (Theme::Light, light)] {
+        ctx.style_mut_of(theme, |style| {
+            style.animation_time = if animate { 0.12 } else { 0.0 };
+            style.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
+            style.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
+            style.spacing.button_padding = egui::Vec2::new(10.0, 5.0);
+            let visuals = &mut style.visuals;
+            visuals.panel_fill = base;
+            visuals.window_fill = card;
+            visuals.extreme_bg_color = field;
+            visuals.window_stroke.color = border;
+            visuals.menu_corner_radius = 10.into();
+            visuals.window_corner_radius = 10.into();
+            visuals.selection.bg_fill = app::ACCENT.gamma_multiply(0.45);
+            visuals.weak_text_color = Some(weak);
+            let widgets = &mut visuals.widgets;
+            for look in [
+                &mut widgets.noninteractive,
+                &mut widgets.inactive,
+                &mut widgets.hovered,
+                &mut widgets.active,
+                &mut widgets.open,
+            ] {
+                look.corner_radius = 7.into();
+            }
+            widgets.noninteractive.bg_stroke.color = border;
+            widgets.noninteractive.fg_stroke.color = text;
+            widgets.inactive.fg_stroke.color = text;
+        });
+    }
+}
+
+/// Сколько строк за щелчок колеса выбрано в настройках мыши Windows.
+fn wheel_lines() -> f32 {
+    let mut lines = 3u32;
+    // SAFETY: для этого запроса функция пишет одно число.
+    unsafe {
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0);
+    }
+    // Огромное число означает «на страницу».
+    if lines > 100 { 15.0 } else { lines as f32 }
+}
+
+/// Настройка Windows «Анимировать элементы управления и элементы внутри окна».
+fn windows_animates() -> bool {
+    let mut on = 1i32;
+    // SAFETY: для этого запроса функция пишет один BOOL.
+    unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0);
+    }
+    on != 0
+}
+
+/// Segoe UI, как в остальной системе, и значки Windows; если их нет, остаётся встроенный шрифт.
+fn use_windows_font(ctx: &egui::Context) {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let mut fonts = egui::FontDefinitions::default();
+    let family = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+    // Последний вставляется первым: сначала буквы, потом значки.
+    for file in ["segmdl2.ttf", "segoeui.ttf"] {
+        if let Ok(bytes) = std::fs::read(format!("{windir}\\Fonts\\{file}")) {
+            fonts.font_data.insert(file.into(), egui::FontData::from_owned(bytes).into());
+            family.insert(0, file.into());
+        }
+    }
+    ctx.set_fonts(fonts);
+}

@@ -1,0 +1,57 @@
+[package]
+name = "filer"
+version = "0.1.0"
+edition = "2024"
+description = "Быстрый проводник для Windows 10 и 11"
+publish = false
+
+[dependencies]
+egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.38.1", default-features = false }
+raw-window-handle = "0.6"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+windows = { version = "0.62.2", default-features = false, features = [
+    "std",
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+windows-core = "0.62.2"
+windows-sys = { version = "0.101.0", features = [
+    "Wdk_Graphics_Direct3D",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_Security",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Без полных отладочных сведений папка сборки заметно меньше, а строки ошибок видны.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
