@@ -1,6 +1,7 @@
 //! Окно: события winit передаются в egui, готовый кадр выводится через GDI.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, HDC, ReleaseDC, SetDIBitsToDevice,
 };
+use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows_sys::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAR, APPBARDATA, DefSubclassProc,
     SHAppBarMessage, SetWindowSubclass,
@@ -20,8 +22,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetClientRect, GetSystemMetrics, GetWindowRect,
     HTCLIENT, HTMAXBUTTON, HTTOP, IsZoomed, NCCALCSIZE_PARAMS, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSMICON,
     SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SYSTEM_METRICS_INDEX, SetWindowLongPtrW, SetWindowPos, WM_ERASEBKGND, WM_NCCALCSIZE,
-    WM_NCHITTEST, WNDPROC,
+    SYSTEM_METRICS_INDEX, SetWindowLongPtrW, SetWindowPos, WM_ENDSESSION, WM_ERASEBKGND,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_QUERYENDSESSION, WNDPROC,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -100,10 +102,12 @@ pub struct Closed {
 }
 
 /// Показывает окно и работает, пока его не закроют.
+/// `on_end` получает размер окна, когда Windows выключается: потом она закрывает программу сама.
 pub fn run(
     settings: Settings,
     ctx: egui::Context,
     on_open: impl FnOnce(isize) + 'static,
+    on_end: impl Fn([f64; 2]) + 'static,
     ui: impl FnMut(&mut egui::Ui),
 ) -> Result<Closed, Box<dyn std::error::Error>> {
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
@@ -115,6 +119,13 @@ pub fn run(
             let _ = proxy.send_event(Wake::At(when));
         }
     });
+    let session = Session {
+        on_end: Rc::new(on_end),
+        size: settings.size,
+        busy: Arc::clone(&settings.busy),
+        held: false,
+    };
+    SESSION.set(Some(session));
     let mut runner = Runner {
         settings,
         ctx,
@@ -131,7 +142,9 @@ pub fn run(
         close: false,
         modifiers: ModifiersState::empty(),
     };
-    event_loop.run_app(&mut runner)?;
+    let result = event_loop.run_app(&mut runner);
+    SESSION.set(None);
+    result?;
     if let Some(error) = runner.failed {
         return Err(error.into());
     }
@@ -182,6 +195,7 @@ impl<F: FnMut(&mut egui::Ui)> Runner<F> {
         // Развёрнутое окно должно помнить обычный размер, а не размер экрана.
         if open.shown && !open.window.is_maximized() {
             self.settings.size = size.to_logical::<f64>(open.window.scale_factor()).into();
+            with_session(|session| session.size = self.settings.size);
         }
         let now = Instant::now();
         let passed = now - self.last_frame;
@@ -395,6 +409,61 @@ fn icon(id: u16, metric: SYSTEM_METRICS_INDEX) -> Option<Icon> {
     Icon::from_resource(id, Some(PhysicalSize::new(side, side))).ok()
 }
 
+/// Что нужно, когда Windows выключается.
+struct Session {
+    on_end: Rc<dyn Fn([f64; 2])>,
+    size: [f64; 2],
+    busy: Arc<Busy>,
+    /// Попросили Windows подождать, пока закончится работа с файлами.
+    held: bool,
+}
+
+thread_local! {
+    static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+}
+
+fn with_session<T>(act: impl FnOnce(&mut Session) -> T) -> Option<T> {
+    SESSION.with_borrow_mut(|session| session.as_mut().map(act))
+}
+
+/// Можно ли выключать Windows. Если файлы ещё копируются, она покажет, чего ждёт, а окно
+/// закроется само, когда они закончатся. Выключить всё равно можно, это решает пользователь.
+fn may_end(hwnd: HWND) -> bool {
+    let wait = with_session(|session| {
+        let wait = session.busy.is_busy();
+        // Просьбу закрыться могли высказать и раньше, её отмена выключения не касается.
+        if wait && !session.busy.is_closing() {
+            session.busy.close();
+            session.held = true;
+        }
+        wait
+    });
+    let wait = wait.unwrap_or(false);
+    if wait {
+        let reason: Vec<u16> = "Работаю с файлами…".encode_utf16().chain([0]).collect();
+        // SAFETY: окно принадлежит этому потоку, строка завершена нулём.
+        unsafe { ShutdownBlockReasonCreate(hwnd, reason.as_ptr()) };
+    }
+    !wait
+}
+
+/// Windows решила, выключаться ли. После ответа программы может уже не быть.
+fn session_ends(hwnd: HWND, ends: bool) {
+    if ends {
+        if let Some((on_end, size)) = with_session(|session| (Rc::clone(&session.on_end), session.size)) {
+            on_end(size);
+        }
+        return;
+    }
+    // SAFETY: окно принадлежит этому потоку; причины может и не быть.
+    unsafe { ShutdownBlockReasonDestroy(hwnd) };
+    with_session(|session| {
+        if std::mem::take(&mut session.held) {
+            session.busy.stay();
+        }
+    });
+}
+
 /// Убирает заголовок Windows, чтобы программа рисовала свой. Остальная рамка настоящая:
 /// тень, изменение размера и прилипание к краям экрана работают как у всех окон.
 fn remove_title(hwnd: isize, size: PhysicalSize<i32>) {
@@ -441,6 +510,13 @@ unsafe extern "system" fn without_title(
                 leave_room_for_taskbar(inner);
             }
             return result;
+        }
+        if msg == WM_QUERYENDSESSION {
+            return may_end(hwnd).into();
+        }
+        if msg == WM_ENDSESSION {
+            session_ends(hwnd, w != 0);
+            return 0;
         }
         if version::is_11()
             && let Some(result) = version::maximize_button(hwnd, msg, w, l)

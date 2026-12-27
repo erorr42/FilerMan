@@ -95,6 +95,11 @@ impl Busy {
         !self.is_busy()
     }
 
+    /// Закрываться раздумали.
+    pub fn stay(&self) {
+        self.closing.store(false, Ordering::SeqCst);
+    }
+
     pub fn is_closing(&self) -> bool {
         self.closing.load(Ordering::SeqCst)
     }
@@ -813,7 +818,9 @@ pub mod tests {
         let busy = Busy::default();
         busy.begin();
         assert!(!busy.close() && !busy.may_close());
+        busy.stay();
         busy.end();
-        assert!(busy.may_close());
+        assert!(!busy.may_close(), "закрываться раздумали");
+        assert!(busy.close() && busy.may_close());
     }
 }
