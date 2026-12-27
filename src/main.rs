@@ -2,6 +2,7 @@
 
 mod app;
 mod beat;
+mod crash;
 mod drag;
 mod folder;
 mod format;
@@ -27,12 +28,26 @@ mod watch;
 mod wheel;
 mod window;
 
+use std::process::ExitCode;
+
 use egui::{Color32, FontId, TextStyle, Theme};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
 };
 
-fn main() -> Result<(), winit::error::EventLoopError> {
+fn main() -> ExitCode {
+    let log = prefs::path().map(|file| file.with_file_name("crash.log"));
+    crash::watch("FilerMan", log, || {});
+    match work() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            crash::tell(&format!("Не удалось открыть окно: {error}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn work() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = egui::Context::default();
     let file = prefs::path();
     let saved = file.as_deref().map(prefs::load_own).unwrap_or_default();
