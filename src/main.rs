@@ -4,6 +4,7 @@ mod app;
 mod beat;
 mod crash;
 mod drag;
+mod explorer;
 mod folder;
 mod format;
 mod gif;
@@ -24,6 +25,7 @@ mod sizes;
 #[cfg(test)]
 mod tests;
 mod thumbs;
+mod update;
 mod version;
 mod watch;
 mod wheel;
@@ -37,6 +39,9 @@ use egui::{Color32, FontId, TextStyle, Theme};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
 };
+
+/// Откуда узнавать о новых версиях.
+const REPO: &str = "erorr42/FilerMan";
 
 fn main() -> ExitCode {
     let log = prefs::path().map(|file| file.with_file_name("crash.log"));
@@ -56,7 +61,13 @@ fn work() -> Result<(), Box<dyn std::error::Error>> {
     let saved = file.as_deref().map(prefs::load_own).unwrap_or_default();
     lang::set_english(saved.english);
     // Папки начинают читаться раньше окна, чтобы список был готов к первому кадру.
-    let app = app::App::new(&ctx, &saved);
+    let mut app = app::App::new(&ctx, &saved);
+    if let Some(asked) = std::env::args_os().nth(1) {
+        app.open_asked(&asked.to_string_lossy());
+    }
+    // Проводник запускает программу прямо в папке, и ту было бы не удалить, пока окно открыто.
+    let _ = std::env::set_current_dir(std::env::var_os("WINDIR").unwrap_or("C:\\".into()));
+    std::thread::spawn(explorer::renew);
     let hwnd = app.window.clone();
     let busy = app.busy.clone();
     use_windows_font(&ctx);

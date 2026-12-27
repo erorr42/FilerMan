@@ -415,6 +415,44 @@ fn long_list_scrolls_to_selection() {
 }
 
 #[test]
+fn favorites_are_kept_in_the_side_panel() {
+    let (_folder, left, right) = sample("favorites");
+    let mut h = Harness::new(&left, &right);
+    let album = left.join("Альбом");
+    assert!(!h.shows("Избранное"));
+    h.click_at(h.position("Альбом"), PointerButton::Secondary, 1);
+    h.click("Добавить в избранное");
+    assert!(h.shows("Избранное"));
+    assert_eq!(h.app.prefs([1180.0, 720.0]).favorites, std::slice::from_ref(&album));
+    // Первая надпись — в полосе слева, вторая — в списке.
+    h.click("Альбом");
+    assert_eq!(h.path(0), album);
+    // Открытую папку убирают через пустое место в ней.
+    h.click_at(Pos2::new(400.0, 500.0), PointerButton::Secondary, 1);
+    h.click("Убрать из избранного");
+    assert!(!h.shows("Избранное") && h.app.prefs([1180.0, 720.0]).favorites.is_empty());
+}
+
+#[test]
+fn opens_what_it_was_started_with() {
+    let (_folder, left, right) = sample("asked");
+    let mut h = Harness::fresh(&left, &right);
+    let count = h.app.panes[0].tabs.len();
+    // Файл: открыта его папка, и он выделен. Прежние вкладки на месте.
+    h.app.open_asked(&left.join("кот.jpg").display().to_string());
+    h.settle();
+    assert_eq!((h.path(0), h.selected(0)), (left.as_path(), Some("кот.jpg")));
+    assert_eq!(h.app.panes[0].tabs.len(), count);
+    h.app.open_asked(&format!("\"{}\"", left.join("Альбом").display()));
+    h.settle();
+    assert_eq!(h.path(0), left.join("Альбом"));
+    assert_eq!(h.app.panes[0].tabs.len(), count + 1);
+    // Так приходит корень диска: черта перед кавычкой съедает кавычку.
+    h.app.open_asked("C:\"");
+    assert_eq!(h.path(0), Path::new("C:\\"));
+}
+
+#[test]
 fn tabs_survive_restart() {
     let (_folder, left, right) = sample("restart");
     let mut h = Harness::new(&left, &right);

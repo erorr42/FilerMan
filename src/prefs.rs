@@ -23,6 +23,8 @@ pub struct Prefs {
     /// Громкость просмотра, от 0 до 1.
     pub volume: f32,
     pub english: bool,
+    /// Папки, которые выбрал сам пользователь.
+    pub favorites: Vec<PathBuf>,
     pub panes: [PanePrefs; 2],
 }
 
@@ -30,7 +32,7 @@ impl Default for Prefs {
     fn default() -> Self {
         let view = View { sort: SortBy::Name, descending: false, hidden: false, tiles: false };
         let pane = PanePrefs { view, tabs: Vec::new(), current: 0 };
-        Self { size: [1180.0, 720.0], two: true, active: 0, volume: 0.5, english: windows_is_english(), panes: [pane.clone(), pane] }
+        Self { size: [1180.0, 720.0], two: true, active: 0, volume: 0.5, english: windows_is_english(), favorites: Vec::new(), panes: [pane.clone(), pane] }
     }
 }
 
@@ -79,6 +81,12 @@ fn parse(text: &str) -> Prefs {
                 "en" => prefs.english = true,
                 _ => {}
             },
+            "favorite" => {
+                let path = PathBuf::from(value);
+                if path.is_absolute() && prefs.favorites.len() < MAX_TABS && !prefs.favorites.contains(&path) {
+                    prefs.favorites.push(path);
+                }
+            }
             "active" => prefs.active = value.parse().ok().filter(|&n| n < 2).unwrap_or(0),
             _ => {
                 let Some((name, pane)) = key.split_once('.') else { continue };
@@ -117,9 +125,12 @@ fn to_text(prefs: &Prefs) -> String {
         prefs.size[0], prefs.size[1], prefs.two, prefs.active, prefs.volume,
         if prefs.english { "en" } else { "ru" }
     );
+    for path in &prefs.favorites {
+        // В строку запись не может не удаться.
+        let _ = writeln!(text, "favorite={}", path.display());
+    }
     for (n, pane) in prefs.panes.iter().enumerate() {
         let sort = SORTS.iter().find(|(s, _)| *s == pane.view.sort).map_or("", |(_, name)| name);
-        // В строку запись не может не удаться.
         let _ = write!(
             text,
             "sort.{n}={sort}\ndescending.{n}={}\nhidden.{n}={}\ntiles.{n}={}\ncurrent.{n}={}\n",
@@ -145,7 +156,7 @@ mod tests {
             let view = View { sort, descending: true, hidden: true, tiles: true };
             let pane = PanePrefs { view, tabs: vec!["C:\\".into(), "D:\\а = б".into()], current: 1 };
             let panes = [pane, Prefs::default().panes[1].clone()];
-            let prefs = Prefs { size: [1000.0, 700.0], two: false, active: 1, volume: 0.25, english: true, panes };
+            let prefs = Prefs { size: [1000.0, 700.0], two: false, active: 1, volume: 0.25, english: true, favorites: vec!["C:\\а = б".into(), "\\\\сервер\\x".into()], panes };
             save(&file, &prefs).unwrap();
             assert_eq!(load(&file), prefs);
         }
@@ -166,7 +177,7 @@ mod tests {
     #[test]
     fn broken_file_gives_defaults() {
         let broken = "width=-5\nheight=NaN\ntwo=2\nactive=7\nvolume=2\nsort.0=?\ncurrent.0=9\ntab.5=C:\\\n\
-                      tab.0=\ntab.1=не путь\ntab\n\0\u{1}=x";
+                      tab.0=\ntab.1=не путь\ntab\nfavorite=\nfavorite=x\n\0\u{1}=x";
         assert_eq!(parse(broken), Prefs::default());
     }
 }

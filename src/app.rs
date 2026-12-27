@@ -29,8 +29,9 @@ use crate::search::{self, Renew, Searcher};
 use crate::preview::{About, Ask, File, Preview, Turn};
 use crate::sizes::Sizes;
 use crate::thumbs::{self, Thumbs};
+use crate::update::Update;
 use crate::watch::Watch;
-use crate::{shell, shortcut, version};
+use crate::{explorer, shell, shortcut, version};
 
 pub const ACCENT: Color32 = Color32::from_rgb(78, 140, 255);
 const ERROR: Color32 = Color32::from_rgb(215, 80, 70);
@@ -56,6 +57,7 @@ pub mod glyph {
     pub const UP: &str = "\u{E74A}";
     pub const SEARCH: &str = "\u{E721}";
     pub const EYE: &str = "\u{E890}";
+    pub const GEAR: &str = "\u{E713}";
     pub const CLEAR: &str = "\u{E711}";
     pub const COPY: &str = "\u{E8C8}";
     pub const MOVE: &str = "\u{E8DE}";
@@ -122,6 +124,8 @@ enum Action {
     /// Меню Windows для выделенного, для этого пути или для открытой папки.
     System(On),
     Properties(On),
+    /// Добавить папку в избранное или убрать оттуда.
+    Star(PathBuf),
 }
 
 #[derive(Clone)]
@@ -204,6 +208,10 @@ pub struct App {
     /// Строку сейчас правят, менять её текст нельзя.
     typing: bool,
     places: Vec<Place>,
+    favorites: Vec<PathBuf>,
+    /// Есть ли строка «Открыть в FilerMan» в меню Проводника. `None` — ещё не смотрели.
+    in_explorer: Option<bool>,
+    update: Update,
     drives: Drives,
     letters: u32,
     icons: Icons,
@@ -278,6 +286,9 @@ impl App {
             omni: String::new(),
             typing: false,
             places,
+            favorites: prefs.favorites.clone(),
+            in_explorer: None,
+            update: Update::new(crate::REPO),
             drives: Drives::start(ctx.clone()),
             letters: places::letters(),
             icons: Icons::start(ctx),
@@ -335,7 +346,31 @@ impl App {
 
     pub fn prefs(&self, size: [f64; 2]) -> Prefs {
         let panes = [self.panes[0].prefs(), self.panes[1].prefs()];
-        Prefs { size, two: self.two, active: self.active, volume: self.volume, english: is_english(), panes }
+        Prefs {
+            size,
+            two: self.two,
+            active: self.active,
+            volume: self.volume,
+            english: is_english(),
+            favorites: self.favorites.clone(),
+            panes,
+        }
+    }
+
+    /// Открывает то, с чем запустили программу: папку в новой вкладке или файл в его папке.
+    pub fn open_asked(&mut self, text: &str) {
+        // Из «"C:\"» получается «C:"»: черта перед кавычкой её отменяет.
+        let text = text.trim().trim_matches('"');
+        let here = std::env::current_dir().unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+        let (path, select) = resolve(text, &here);
+        let pane = self.pane();
+        if pane.tab().path != path {
+            pane.open_tab(path);
+        }
+        pane.tab_mut().select_later(select.into_iter().collect());
     }
 
     fn pane(&mut self) -> &mut Pane {
@@ -357,6 +392,9 @@ impl App {
         }
         while let Ok(finished) = self.finished.1.try_recv() {
             self.finish(&ctx, finished);
+        }
+        if let Some((ok, text)) = self.update.receive() {
+            self.message = Some(Message { text, is_error: !ok });
         }
         for answer in self.menus.answers() {
             self.obey(&ctx, answer);
@@ -638,8 +676,16 @@ impl App {
                 self.message = None;
                 // Подписи дисков готовит фоновый поток.
                 self.drives.refresh();
+                #[cfg(not(test))]
+                if explorer::is_on() {
+                    let _ = explorer::set(true);
+                }
                 ctx.request_repaint();
             }
+            Action::Star(path) => match self.favorites.iter().position(|p| *p == path) {
+                Some(at) => _ = self.favorites.remove(at),
+                None => self.favorites.push(path),
+            },
             Action::System(on) => self.system(ctx, on, false),
             Action::Properties(on) => self.system(ctx, on, true),
         }
@@ -1474,9 +1520,34 @@ impl App {
                 if tool(ui, true, pane.view.hidden, glyph::EYE, hint).clicked() {
                     pane.show_hidden(!pane.view.hidden);
                 }
+                let gear = tool(ui, true, false, glyph::GEAR, tr("Настройки", "Settings"));
+                let menu = egui::Popup::menu(&gear).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                if menu.show(|ui| self.settings_ui(ui)).is_none() {
+                    // Меню Проводника могли поменять и без нас, поэтому спросим снова.
+                    self.in_explorer = None;
+                }
                 ui.add_space(4.0);
                 self.omni_ui(ui);
             });
+        });
+    }
+
+    fn settings_ui(&mut self, ui: &mut Ui) {
+        ui.set_width(300.0);
+        let mut on = *self.in_explorer.get_or_insert_with(explorer::is_on);
+        let title = tr("«Открыть в FilerMan» в меню Проводника", "“Open in FilerMan” in the Explorer menu");
+        let hint = tr("Правая кнопка по папке или диску. В Windows 11 строка лежит в «Показать дополнительные параметры»", "Right-click a folder or a drive. In Windows 11 it is under “Show more options”");
+        if ui.checkbox(&mut on, title).on_hover_text(hint).changed() {
+            self.in_explorer = None;
+            if let Err(error) = explorer::set(on) {
+                self.fail(say!("Не получилось: {error}", "Did not work: {error}"));
+            }
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if let Some(page) = self.update.button(ui) {
+                self.in_background(ui.ctx(), move |window| shell::browse(window, &page));
+            }
         });
     }
 
@@ -1612,8 +1683,17 @@ impl App {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let here = self.panes[self.active].tab().path.clone();
-            side_title(ui, tr("Места", "Places"));
             let mut chosen = Vec::new();
+            if !self.favorites.is_empty() {
+                side_title(ui, tr("Избранное", "Favorites"));
+                for path in &self.favorites {
+                    let icon = self.icons.get(&IconId::Own(path.clone())).map(|t| t.id());
+                    let row = side_row(ui, &name_of(path), icon, here == *path, None);
+                    chosen.push((row.on_hover_text(path.display().to_string()), path));
+                }
+                ui.add_space(10.0);
+            }
+            side_title(ui, tr("Места", "Places"));
             for place in &self.places {
                 let icon = self.icons.get(&IconId::Own(place.path.clone())).map(|t| t.id());
                 chosen.push((side_row(ui, place.title.get(), icon, here == place.path, None), &place.path));
@@ -1634,7 +1714,8 @@ impl App {
                 if response.middle_clicked() {
                     self.actions.push(Action::NewTab(self.active, path.clone()));
                 }
-                folder_menu(response, &mut self.actions, self.active, path, None, false);
+                let starred = self.favorites.contains(path);
+                folder_menu(response, &mut self.actions, self.active, path, None, false, starred);
             }
         });
     }
@@ -1800,6 +1881,8 @@ impl App {
                     self.actions.push(Action::Paste);
                 }
                 if here {
+                    let path = &self.panes[n].tab().path;
+                    star_menu(ui, &mut self.actions, path, self.favorites.contains(path));
                     ui.separator();
                     system_menu(ui, &mut self.actions, On::Inside);
                 }
@@ -2070,7 +2153,8 @@ impl App {
         if response.secondary_clicked() && shift {
             self.actions.push(Action::System(On::Selected { keys: false }));
         } else if is_dir {
-            folder_menu(&response, &mut self.actions, n, &path, Some(one), found);
+            let starred = self.favorites.contains(&path);
+            folder_menu(&response, &mut self.actions, n, &path, Some(one), found, starred);
         } else {
             response.context_menu(|ui| {
                 if ui.button(tr("Открыть", "Open")).clicked() {
@@ -2587,6 +2671,7 @@ fn folder_menu(
     path: &Path,
     edit: Option<bool>,
     found: bool,
+    starred: bool,
 ) {
     response.context_menu(|ui| {
         if ui.button(tr("Открыть", "Open")).clicked() {
@@ -2598,11 +2683,22 @@ fn folder_menu(
         if ui.button(tr("Открыть в другой панели", "Open in the other pane")).clicked() {
             actions.push(Action::OtherPane(n, path.to_owned()));
         }
+        star_menu(ui, actions, path, starred);
         if found && ui.button(REVEAL.get()).clicked() {
             actions.push(Action::Reveal(n, path.to_owned()));
         }
         common_menu(ui, actions, path, edit);
     });
+}
+
+fn star_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path, starred: bool) {
+    let title = match starred {
+        true => tr("Убрать из избранного", "Remove from favorites"),
+        false => tr("Добавить в избранное", "Add to favorites"),
+    };
+    if ui.button(title).clicked() {
+        actions.push(Action::Star(path.to_owned()));
+    }
 }
 
 fn common_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path, edit: Option<bool>) {
