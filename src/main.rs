@@ -8,6 +8,7 @@ mod folder;
 mod format;
 mod gif;
 mod icons;
+mod lang;
 mod menu;
 mod ops;
 mod pane;
@@ -43,7 +44,7 @@ fn main() -> ExitCode {
     match work() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            crash::tell(&format!("Не удалось открыть окно: {error}"));
+            crash::tell(&lang::say!("Не удалось открыть окно: {error}", "Could not open the window: {error}"));
             ExitCode::FAILURE
         }
     }
@@ -53,6 +54,7 @@ fn work() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = egui::Context::default();
     let file = prefs::path();
     let saved = file.as_deref().map(prefs::load_own).unwrap_or_default();
+    lang::set_english(saved.english);
     // Папки начинают читаться раньше окна, чтобы список был готов к первому кадру.
     let app = app::App::new(&ctx, &saved);
     let hwnd = app.window.clone();

@@ -31,6 +31,7 @@ use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use crate::app::{ACCENT, area, glyph, sign, text, tool};
 use crate::format;
 use crate::gif::{Film, Gif};
+use crate::lang::{Text, tr};
 use crate::player::{Player, State};
 
 /// Больше этого из текстового файла не читаем: просмотр должен открываться сразу.
@@ -97,7 +98,7 @@ enum Content {
     Picture { image: ColorImage, full: [u32; 2], moving: bool },
     Media { music: bool, cover: Option<ColorImage>, title: String, artist: String },
     Text { text: String, cut: bool },
-    Nothing(&'static str),
+    Nothing(Text),
 }
 
 struct Request {
@@ -112,7 +113,7 @@ enum Shown {
     /// Кадр или обложка; у музыки без обложки пусто.
     Media { screen: Option<Screen>, music: bool, title: String, artist: String },
     Text { text: String, cut: bool, rows: Vec<(usize, usize)>, columns: usize },
-    Nothing(&'static str),
+    Nothing(Text),
 }
 
 /// Картинка на экране, разрезанная на текстуры.
@@ -375,9 +376,9 @@ impl Preview {
             }
             let opening = !current || media.as_ref().is_some_and(|s| !s.ready && s.failed.is_none());
             if let Some(State { failed: Some(why), .. }) = &media {
-                note(ui, body, glyph::PAGE, why);
+                note(ui, body, glyph::PAGE, why.get());
             } else if opening && self.since.elapsed() > PATIENCE {
-                note(ui, body, glyph::FOLDER, "Открываю…");
+                note(ui, body, glyph::FOLDER, tr("Открываю…", "Opening…"));
             } else if let Some(state) = media.filter(|state| state.ready) {
                 self.media_ui(&mut area(ui, body, "media"), &state, &about.name, scale);
             } else if let Some((_, _, shown)) = &mut self.shown {
@@ -432,8 +433,8 @@ impl Preview {
             tool(&mut area(ui, at, hint), true, false, glyph, hint).clicked()
         };
         let (glyph, hint) = match state.playing {
-            true => (glyph::PAUSE, "Пауза (P)"),
-            false => (glyph::PLAY, "Играть (P)"),
+            true => (glyph::PAUSE, tr("Пауза (P)", "Pause (P)")),
+            false => (glyph::PLAY, tr("Играть (P)", "Play (P)")),
         };
         let pause = button(bar.left() - 6.0, glyph, hint);
         // В узком окне остаётся только выключатель звука.
@@ -441,7 +442,7 @@ impl Preview {
         let sound = bar.right() - if wide { 130.0 } else { 30.0 };
         let silent = self.muted || self.volume == 0.0;
         let glyph = if silent { glyph::MUTE } else { glyph::SOUND };
-        let mute = button(sound, glyph, if silent { "Включить звук (M)" } else { "Без звука (M)" });
+        let mute = button(sound, glyph, if silent { tr("Включить звук (M)", "Unmute (M)") } else { tr("Без звука (M)", "Mute (M)") });
         if pause {
             self.turn(Turn::Pause);
         }
@@ -507,10 +508,10 @@ fn head_ui(ui: &mut Ui, about: &About, details: &str) -> Option<Ask> {
     let mut right = rect.right() - 8.0;
     let (at, count) = about.place;
     for (glyph, hint, enabled, what) in [
-        (glyph::CLEAR, "Закрыть (Пробел или Esc)", true, Ask::Close),
-        (glyph::OPEN, "Открыть в программе (Enter)", true, Ask::Open),
-        (glyph::FORWARD, "Следующий (→)", at + 1 < count, Ask::Next),
-        (glyph::BACK, "Предыдущий (←)", at > 0, Ask::Previous),
+        (glyph::CLEAR, tr("Закрыть (Пробел или Esc)", "Close (Space or Esc)"), true, Ask::Close),
+        (glyph::OPEN, tr("Открыть в программе (Enter)", "Open in its program (Enter)"), true, Ask::Open),
+        (glyph::FORWARD, tr("Следующий (→)", "Next (→)"), at + 1 < count, Ask::Next),
+        (glyph::BACK, tr("Предыдущий (←)", "Previous (←)"), at > 0, Ask::Previous),
     ] {
         let button = Rect::from_min_size(Pos2::new(right - 34.0, rect.top() + 7.0), Vec2::splat(34.0));
         right -= 38.0;
@@ -541,7 +542,7 @@ fn note(ui: &Ui, rect: Rect, glyph: &str, line: &str) {
 
 fn show(ui: &mut Ui, rect: Rect, shown: &mut Shown, is_dir: bool, pages: f32, scale: f32) {
     match shown {
-        Shown::Nothing(why) => note(ui, rect, if is_dir { glyph::FOLDER } else { glyph::PAGE }, why),
+        Shown::Nothing(why) => note(ui, rect, if is_dir { glyph::FOLDER } else { glyph::PAGE }, why.get()),
         Shown::Picture { screen, .. } => {
             screen.paint(ui, rect, scale);
         }
@@ -577,7 +578,7 @@ fn show(ui: &mut Ui, rect: Rect, shown: &mut Shown, is_dir: bool, pages: f32, sc
                     };
                     match rows.get(row) {
                         Some(&(from, to)) => put(&text[from..to], color),
-                        None => put("… показано только начало файла", ui.visuals().weak_text_color()),
+                        None => put(tr("… показано только начало файла", "… only the beginning of the file is shown"), ui.visuals().weak_text_color()),
                     };
                 }
             });
@@ -632,14 +633,14 @@ fn extension(path: &Path) -> String {
 fn read(factory: Option<&IWICImagingFactory>, request: &Request) -> Content {
     let File { path, bytes, is_dir, in_cloud, .. } = &request.file;
     if *is_dir {
-        return Content::Nothing("Папка");
+        return Content::Nothing(Text("Папка", "Folder"));
     }
     if *in_cloud {
         // Открыть — значит скачать, а этого не просили.
-        return Content::Nothing("Файл лежит только в облаке. Enter скачает и откроет его");
+        return Content::Nothing(Text("Файл лежит только в облаке. Enter скачает и откроет его", "The file is only in the cloud. Enter downloads and opens it"));
     }
     if *bytes == 0 {
-        return Content::Nothing("Файл пуст");
+        return Content::Nothing(Text("Файл пуст", "The file is empty"));
     }
     let extension = extension(path);
     let music = MUSIC.contains(&extension.as_str());
@@ -657,17 +658,17 @@ fn read(factory: Option<&IWICImagingFactory>, request: &Request) -> Content {
     if PICTURES.contains(&extension.as_str()) {
         return match factory.and_then(|factory| picture(factory, path, request.limit).ok()) {
             Some((image, full)) => Content::Picture { image, full, moving: false },
-            None => Content::Nothing("Картинка повреждена, или Windows не умеет открывать такие"),
+            None => Content::Nothing(Text("Картинка повреждена, или Windows не умеет открывать такие", "The picture is damaged, or Windows cannot open this kind")),
         };
     }
     let mut start = Vec::new();
     let file = std::fs::File::open(path);
     if file.and_then(|file| file.take(TEXT_LIMIT as u64).read_to_end(&mut start)).is_err() {
-        return Content::Nothing("Не получилось прочитать: файл занят или нет доступа");
+        return Content::Nothing(Text("Не получилось прочитать: файл занят или нет доступа", "Could not read it: the file is in use or access is denied"));
     }
     match decode(&start) {
         Some(text) => Content::Text { text, cut: *bytes > start.len() as u64 },
-        None => Content::Nothing("Для таких файлов просмотра нет"),
+        None => Content::Nothing(Text("Для таких файлов просмотра нет", "There is no preview for this kind of file")),
     }
 }
 
@@ -946,8 +947,8 @@ pub mod tests {
         let Content::Picture { image, full, .. } = open(&path, [600, 600]) else { panic!() };
         assert_eq!((full, image.resolution()), ([3000, 1500], [600, 300]));
         std::fs::write(&path, b"BM not a picture").unwrap();
-        assert!(matches!(open(&path, [9, 9]), Content::Nothing(why) if why.contains("повреждена")));
-        assert!(matches!(open(&folder.0.join("нет.txt"), [9, 9]), Content::Nothing(why) if why.contains("прочитать")));
+        assert!(matches!(open(&path, [9, 9]), Content::Nothing(why) if why.0.contains("повреждена")));
+        assert!(matches!(open(&folder.0.join("нет.txt"), [9, 9]), Content::Nothing(why) if why.0.contains("прочитать")));
     }
 
     #[test]

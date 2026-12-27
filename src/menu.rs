@@ -34,6 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{BOOL, Error, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, PSTR, Result, w};
 
+use crate::lang::{Text, say, tr};
 use crate::version;
 
 /// Для чего меню.
@@ -172,7 +173,7 @@ fn work(requests: &Receiver<Request>, hidden: &AtomicIsize, answer: impl Fn(Answ
         let window =
             CreateWindowExW(WS_EX_TOOLWINDOW, class, None, WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None);
         let Ok(window) = window else {
-            return answer(Answer::Failed("Меню Windows не открылось".into()));
+            return answer(Answer::Failed(tr("Меню Windows не открылось", "The Windows menu did not open").into()));
         };
         hidden.store(window.0 as isize, Ordering::SeqCst);
         loop {
@@ -185,8 +186,8 @@ fn work(requests: &Receiver<Request>, hidden: &AtomicIsize, answer: impl Fn(Answ
                     Err(error) if is_refusal(error.code()) => {}
                     Err(error) => {
                         let text = error.message();
-                        let known = text == APART;
-                        let text = if known { text } else { format!("Windows не выполнила команду: {}", text.trim()) };
+                        let known = text == APART.get();
+                        let text = if known { text } else { say!("Windows не выполнила команду: {}", "Windows did not carry out the command: {}", text.trim()) };
                         answer(Answer::Failed(text));
                     }
                 }
@@ -238,7 +239,10 @@ impl Drop for Popup {
     }
 }
 
-const APART: &str = "Выделенное лежит в разных папках, для него у Windows нет общего меню";
+const APART: Text = Text(
+    "Выделенное лежит в разных папках, для него у Windows нет общего меню",
+    "The selected items are in different folders, Windows has no common menu for them",
+);
 /// Номер первой строки; ноль означает, что ничего не выбрано.
 const FIRST: u32 = 1;
 
@@ -254,7 +258,7 @@ unsafe fn serve(hidden: HWND, request: Request) -> Result<Option<Ours>> {
         {
             // Общего меню у файлов из разных папок нет, а общие свойства есть.
             if what != What::Properties {
-                return Err(Error::new(E_INVALIDARG, APART));
+                return Err(Error::new(E_INVALIDARG, APART.get()));
             }
             return SHMultiFileProperties(&items(files)?.BindToHandler::<_, IDataObject>(None, &BHID_DataObject)?, 0).map(|()| None);
         }
@@ -436,7 +440,7 @@ mod tests {
             let apart = Target::Files(vec![path("кот.txt"), path("Лето").join("море.txt")]);
             let show = What::Show { at: (0, 0), more: false };
             let error = serve(HWND::default(), Request { window: 0, target: apart, what: show }).unwrap_err();
-            assert_eq!(error.message(), APART);
+            assert_eq!(error.message(), APART.get());
 
             // Команда выполняется: ярлык рядом с файлом появляется без вопросов.
             let target = Target::Files(vec![path("кот.txt")]);
