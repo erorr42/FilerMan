@@ -999,6 +999,143 @@ fn space_shows_the_file() {
     drop(folder);
 }
 
+/// Самый простой PDF: столько пустых страниц, сколько просили.
+fn pdf(pages: usize) -> Vec<u8> {
+    let kids: Vec<_> = (0..pages).map(|n| format!("{} 0 R", n + 3)).collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!("<< /Type /Pages /Kids [{}] /Count {pages} >>", kids.join(" ")),
+    ];
+    objects.extend((0..pages).map(|_| "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_owned()));
+    let (mut text, mut places) = ("%PDF-1.4\n".to_owned(), Vec::new());
+    for (n, object) in objects.iter().enumerate() {
+        places.push(text.len());
+        text += &format!("{} 0 obj\n{object}\nendobj\n", n + 1);
+    }
+    let start = text.len();
+    text += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    places.iter().for_each(|at| text += &format!("{at:010} 00000 n \n"));
+    text += &format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n", objects.len() + 1);
+    text.into_bytes()
+}
+
+#[test]
+fn space_shows_pdf_pages() {
+    let (_folder, left, right) = sample("pdf");
+    std::fs::write(left.join("акт.pdf"), pdf(3)).unwrap();
+    std::fs::write(left.join("битый.pdf"), "%PDF-1.4 ничего").unwrap();
+    let mut h = Harness::new(&left, &right);
+    let page = |h: &Harness, text: &str| h.texts.iter().any(|(t, _)| t.ends_with(text));
+    h.click("акт.pdf");
+    h.quiet(vec![Event::Text(" ".into())]);
+    h.key(Key::Space, Modifiers::NONE);
+    assert!(page(&h, "страница 1 из 3"), "{:?}", h.texts);
+    h.key(Key::PageDown, Modifiers::NONE);
+    assert!(page(&h, "страница 2 из 3"), "{:?}", h.texts);
+    h.key(Key::End, Modifiers::NONE);
+    h.key(Key::PageDown, Modifiers::NONE);
+    assert!(page(&h, "страница 3 из 3"), "{:?}", h.texts);
+    h.key(Key::Home, Modifiers::NONE);
+    assert!(page(&h, "страница 1 из 3"), "{:?}", h.texts);
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(h.selected(0), Some("битый.pdf"));
+    assert!(page(&h, "PDF повреждён, или Windows не может его открыть"), "{:?}", h.texts);
+}
+
+#[test]
+fn walks_inside_an_archive() {
+    let (_folder, left, right) = sample("in-zip");
+    let zip = left.join("фото.zip");
+    let files: [(&[u8], &[u8], u16); 3] = [
+        ("лето/море.txt".as_bytes(), b"wave", 0x800),
+        ("лето/горы/пик.txt".as_bytes(), b"snow", 0x800),
+        ("заметка.txt".as_bytes(), "внутри архива".as_bytes(), 0x800),
+    ];
+    std::fs::write(&zip, crate::archive::tests::stored(&files)).unwrap();
+    let before = std::fs::read(&zip).unwrap();
+    let mut h = Harness::new(&left, &right);
+    h.double_click("фото.zip");
+    assert_eq!((h.path(0), h.names(0)), (zip.as_path(), vec!["лето", "заметка.txt"]));
+    assert!(h.app.opened.is_empty());
+
+    // Просмотр и открытие: файл достаётся во временную папку.
+    h.click("заметка.txt");
+    h.quiet(vec![Event::Text(" ".into())]);
+    h.key(Key::Space, Modifiers::NONE);
+    h.wait("текст из архива", |h| h.shows("внутри архива"));
+    h.key(Key::Escape, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    h.wait("открытый файл", |h| !h.app.opened.is_empty());
+    let opened = h.app.opened.pop().unwrap();
+    assert_eq!(std::fs::read_to_string(&opened).unwrap(), "внутри архива");
+    assert!(opened.starts_with(std::env::temp_dir()) && opened.metadata().unwrap().permissions().readonly());
+
+    // Менять ничего нельзя, и архив остаётся прежним.
+    for (key, modifiers) in [(Key::Delete, Modifiers::NONE), (Key::F2, Modifiers::NONE), (Key::N, Modifiers::CTRL | Modifiers::SHIFT)] {
+        h.key(key, modifiers);
+        assert!(h.shows("Внутри архива ничего менять нельзя. Скопируйте файлы в обычную папку"), "{key:?}: {:?}", h.texts);
+    }
+
+    // Папка копируется в другую панель вместе с содержимым, и это можно отменить.
+    h.click("лето");
+    h.click("Копировать вправо");
+    h.wait("скопированная папка", |h| h.shows("Скопировано: лето"));
+    assert_eq!(std::fs::read(right.join("лето\\горы\\пик.txt")).unwrap(), b"snow");
+    h.key(Key::Z, Modifiers::CTRL);
+    assert!(!right.join("лето").exists());
+
+    // Ctrl+C отдаёт настоящие файлы, их примет любая программа.
+    h.double_click("лето");
+    assert_eq!(h.names(0), ["горы", "море.txt"]);
+    h.click("море.txt");
+    h.event(Event::Copy);
+    h.wait("файл в буфере", |h| h.app.clipboard.is_some());
+    let (paths, cut) = h.app.clipboard.clone().unwrap();
+    assert!(!cut && std::fs::read(&paths[0]).unwrap() == b"wave");
+
+    // Вверх: из папки в архив, из архива — в папку с ним.
+    h.key(Key::Backspace, Modifiers::NONE);
+    assert_eq!((h.path(0), h.selected(0)), (zip.as_path(), Some("лето")));
+    h.key(Key::Backspace, Modifiers::NONE);
+    assert_eq!((h.path(0), h.selected(0)), (left.as_path(), Some("фото.zip")));
+    // И сюда тоже ничего не вставить.
+    h.app.panes[1].go(&h.ctx.clone(), zip.clone(), None);
+    h.settle();
+    h.click("кот.jpg");
+    h.click("Переместить вправо");
+    assert!(h.shows("Внутри архива ничего менять нельзя. Скопируйте файлы в обычную папку"));
+    assert!(left.join("кот.jpg").exists() && std::fs::read(&zip).unwrap() == before);
+    let steps = std::mem::take(&mut h.app.binned);
+    crate::ops::tests::clean_bin(&crate::ops::Outcome { steps, ..Default::default() });
+}
+
+#[test]
+fn searches_inside_files() {
+    let (folder, left, right) = sample("inside-ui");
+    std::fs::write(folder.0.join("слева/Альбом/Лето/план.txt"), "Едем на озеро в июле").unwrap();
+    let mut h = Harness::new(&left, &right);
+    h.key(Key::G, Modifiers::CTRL);
+    assert!(h.shows("Наберите слова, которые есть в файле"), "{:?}", h.texts);
+    h.write("ОЗЕРО");
+    h.wait("найденный файл", |h| h.names(0) == ["план.txt"]);
+    h.settle();
+    assert!(h.shows("Найдено: 1. Проверено файлов: 4. Без скрытых файлов"), "{:?}", h.texts);
+    // Возвращение в окно поиск не повторяет.
+    h.focused = false;
+    h.quiet(vec![]);
+    h.focused = true;
+    h.settle();
+    assert_eq!(h.names(0), ["план.txt"]);
+    // Действия работают с настоящим путём файла.
+    h.key(Key::Enter, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(h.app.opened, [left.join("Альбом\\Лето\\план.txt")]);
+    h.click("Папка");
+    assert!(h.path(0) == left && h.shows("Ничего не найдено"));
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.names(0).len(), 5);
+}
+
 #[test]
 fn space_plays_music() {
     // SAFETY: вызов без условий.

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod archive;
 mod beat;
 mod crash;
 mod drag;
@@ -9,11 +10,13 @@ mod folder;
 mod format;
 mod gif;
 mod icons;
+mod inside;
 mod lang;
 mod menu;
 mod names;
 mod ops;
 mod pane;
+mod pdf;
 mod places;
 mod player;
 mod prefs;
@@ -102,6 +105,7 @@ fn work() -> Result<(), Box<dyn std::error::Error>> {
     save(closed.size);
     // Окна из меню Windows связаны с окном программы, поэтому оно исчезает последним.
     menu::wait_for_windows();
+    archive::clean();
     drop(closed);
     Ok(())
 }
