@@ -1694,6 +1694,8 @@ impl App {
 
     fn settings_ui(&mut self, ui: &mut Ui) {
         ui.set_width(300.0);
+        let line = ui.visuals().weak_text_color().gamma_multiply(0.6);
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, line);
         let mut on = *self.in_explorer.get_or_insert_with(explorer::is_on);
         let title = tr("«Открыть в FilerMan» в меню Проводника", "“Open in FilerMan” in the Explorer menu");
         let hint = tr("Правая кнопка по папке или диску. В Windows 11 строка лежит в «Показать дополнительные параметры»", "Right-click a folder or a drive. In Windows 11 it is under “Show more options”");
@@ -1705,7 +1707,7 @@ impl App {
         }
         ui.separator();
         ui.horizontal(|ui| {
-            if let Some(page) = self.update.button(ui) {
+            if let Some(page) = self.update.button(ui, true) {
                 self.in_background(ui.ctx(), move |window| shell::browse(window, &page));
             }
         });

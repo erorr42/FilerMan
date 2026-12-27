@@ -178,8 +178,17 @@ impl Names {
     pub fn ui(&mut self, ctx: &egui::Context) -> Option<Answer> {
         let mut answer = None;
         let before = self.rule.clone();
-        let modal = egui::Modal::new(egui::Id::unique("names")).show(ctx, |ui| {
+        let visuals = ctx.global_style().visuals.clone();
+        let line = visuals.window_stroke.color;
+        let frame = egui::Frame::new()
+            .fill(visuals.window_fill)
+            .stroke(egui::Stroke::new(1.0, line))
+            .corner_radius(12.0)
+            .inner_margin(20.0);
+        let modal = egui::Modal::new(egui::Id::unique("names")).frame(frame).show(ctx, |ui| {
             ui.set_width(600.0);
+            // Иначе в светлой теме пустые поля сливаются с окошком.
+            ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, line);
             let count = format::count(self.items.len(), crate::app::OBJECTS);
             ui.label(RichText::new(say!("Переименовать: {count}", "Rename: {count}")).size(17.0).strong());
             ui.add_space(8.0);
@@ -187,6 +196,7 @@ impl Names {
                 ui.add(TextEdit::singleline(text).desired_width(width).margin(egui::Vec2::new(8.0, 6.0)))
             };
             egui::Grid::new("rule").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 30.0;
                 ui.label(tr("Новое имя", "New name"));
                 let name = field(ui, &mut self.rule.name, 420.0);
                 if !std::mem::replace(&mut self.focused, true) {
@@ -200,7 +210,7 @@ impl Names {
                 )).weak().size(12.5));
                 ui.end_row();
                 ui.label(tr("Заменить", "Replace"));
-                ui.horizontal(|ui| {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     field(ui, &mut self.rule.find, 165.0);
                     ui.label(tr("на", "with"));
                     field(ui, &mut self.rule.replace, 165.0);
