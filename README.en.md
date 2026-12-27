@@ -14,7 +14,11 @@ is a single file and needs no installation.
 - **Preview with Space:** pictures, animated GIFs, video, music, PDF and text open over the list, the arrow keys go through the files.
 - **Thumbnails:** Ctrl+2 shows the folder as tiles with pictures and video frames, Ctrl+1 brings the list back. Each pane has its own view.
 - **Favorites:** the folders you need are always on the left. Add them with a right-click.
-- **ZIP archives:** open like ordinary folders; you can preview and copy the files inside.
+- **ZIP archives:** open like ordinary folders; you can preview and copy the files inside. Right-click to compress the selection into a new archive or to extract a whole one.
+- **Who holds the file:** if a file cannot be deleted, FilerMan names the program that has it open and can ask that program to close.
+- **Comparing folders:** Ctrl+D shows what is missing or newer in the folders of the two panes and copies the difference. It never deletes anything.
+- **Identical files:** finds copies by content, not by name. Extra ones go to the Recycle Bin, and one file always stays.
+- **Small helpers:** a new text file, a terminal in this folder, a SHA-256 checksum.
 - **Many names at once:** select files and press F2. Add numbers or replace part of the name, and see the result first.
 - **Windows menu:** commands of other programs such as 7-Zip, “Send to” and “Properties”. Opens from the usual menu or directly with Shift and right-click.
 - **Instant updates:** changes in the open folder are visible at once, including new file sizes.
@@ -35,6 +39,8 @@ language is taken from Windows at first start, and a button in the bottom right 
 ![Searching the whole drive](docs/search.png)
 
 ![Picture preview](docs/preview.png)
+
+![Comparing folders](docs/compare.png)
 
 <details>
 <summary>Light theme</summary>
@@ -60,6 +66,7 @@ The files and drives in the pictures are made up, and the pictures show the Russ
 | Ctrl+Shift+N, F2 | new folder, rename one file or many at once |
 | Delete, Shift+Delete | to the Recycle Bin, delete permanently |
 | Ctrl+Z | undo |
+| Ctrl+D | compare the folders in the panes |
 | Ctrl+1, Ctrl+2 | list, thumbnails |
 | Alt+Enter, Shift+F10 | properties, Windows menu |
 | Ctrl+L | type a path |
@@ -94,7 +101,9 @@ tested on 64-bit Windows 10 22H2; it has not been run on other systems yet.
 - Replacing a file with another of the same name cannot be undone; the program tells you about it.
 - “5 GB or more” as a folder size means that Windows did not let the program read some of the contents. Folder sizes are not counted on network drives.
 - Folders can be opened here from Explorer: turn on “Open in FilerMan” in the settings. In Windows 11 the item is under “Show more options”. The program itself can also be started with a path: `FilerMan.exe "D:\Photos"`.
-- Archives are never changed. Files with a password or a rare kind of compression cannot be extracted: use “Open in another program” in the menu for them. Other archives such as RAR and 7z only open in their own program.
+- When comparing, files with the same size and date are considered identical. If the dates differ but the size is the same, the contents are compared.
+- Identical files are not looked for in the folders of Windows and programs: the copies there are needed where they are. Hidden files count if they are shown (Ctrl+H).
+- Existing archives are never changed, only new ones are created. Files with a password or a rare kind of compression cannot be extracted: use “Open in another program” in the menu for them. Other archives such as RAR and 7z only open in their own program.
 - A file opened straight from an archive is a temporary read-only copy. It is deleted when FilerMan closes.
 - Searching by name shows no more than 10,000 rows. Searching inside files reads all of them, so it takes long in a large folder. PDF and files over 32 MB are skipped.
 - Hidden files are found if they are shown (Ctrl+H).

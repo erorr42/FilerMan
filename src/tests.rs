@@ -1442,7 +1442,7 @@ fn shows_folder_sizes() {
 }
 
 /// Картинки для описания: `cargo test -- --ignored tests::picture`. В FILER_SHOT папка,
-/// где лежат «Отпуск» с файлом «Закат.jpg» и «Проекты».
+/// где лежат «Отпуск» с файлом «Закат.jpg», «Проекты» и «Копия отпуска».
 #[test]
 #[ignore = "рисует картинки, а не проверяет"]
 fn picture() {
@@ -1457,8 +1457,9 @@ fn picture() {
     };
     let drives = [drive("C", 212, 476), drive("P", 640, 931)];
     let (dark, light) = (egui::Theme::Dark, egui::Theme::Light);
-    for (theme, name, open) in [(dark, "dark", false), (light, "light", false), (dark, "preview", true), (dark, "search", false), (dark, "tiles", false), (light, "erase", false)] {
-        let mut h = Harness::fresh(&left, &right);
+    for (theme, name, open) in [(dark, "dark", false), (light, "light", false), (dark, "preview", true), (dark, "search", false), (dark, "tiles", false), (light, "erase", false), (dark, "compare", false)] {
+        let copy = out.join("Копия отпуска");
+        let mut h = Harness::fresh(&left, if name == "compare" { &copy } else { &right });
         crate::use_windows_font(&h.ctx);
         h.ctx.set_theme(theme);
         let mut canvas = crate::raster::Canvas::default();
@@ -1484,6 +1485,10 @@ fn picture() {
             }
             if i == 52 && name == "tiles" {
                 let (key, modifiers) = (Key::Num2, Modifiers::CTRL);
+                events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+            }
+            if i == 52 && name == "compare" {
+                let (key, modifiers) = (Key::D, Modifiers::CTRL);
                 events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
             }
             if i == 52 && name == "erase" {
