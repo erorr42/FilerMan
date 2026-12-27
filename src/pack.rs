@@ -374,7 +374,11 @@ mod tests {
         // Тот же архив открывает и сама Windows.
         let other = folder.0.join("windows");
         let command = format!("Expand-Archive -LiteralPath '{}' -DestinationPath '{}'", zip.display(), other.display());
-        let done = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &command]).status();
+        let done = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &command])
+            // Запущенный из PowerShell 7, прежний нашёл бы его модули, а они ему не подходят.
+            .env_remove("PSModulePath")
+            .status();
         assert!(done.unwrap().success());
         same(&other.join("Отчёты"));
 

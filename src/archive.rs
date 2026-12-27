@@ -581,7 +581,11 @@ pub mod tests {
             folder.0.join("Текст.txt").display(),
             zip.display()
         );
-        let done = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &command]).status();
+        let done = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &command])
+            // Запущенный из PowerShell 7, прежний нашёл бы его модули, а они ему не подходят.
+            .env_remove("PSModulePath")
+            .status();
         assert!(done.unwrap().success());
         assert!(std::fs::metadata(&zip).unwrap().len() < text.len() as u64 / 10);
         let taken = Zip::open(&zip).unwrap().extract(&["Текст.txt".into()], &folder.0.join("x")).unwrap();
