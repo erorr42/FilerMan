@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{E_ABORT, HWND};
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, IBindCtx,
@@ -45,6 +45,10 @@ pub enum Work {
     Erase(Vec<PathBuf>),
     /// Новая папка внутри этой.
     NewFolder(PathBuf),
+    /// Пустой текстовый файл в этой папке.
+    NewFile(PathBuf),
+    /// Каждый файл — в свою папку: так одна папка догоняет другую.
+    Sync(Vec<(PathBuf, PathBuf)>),
     Undo(Vec<Step>),
 }
 
@@ -67,6 +71,8 @@ pub struct Outcome {
     pub erased: Vec<PathBuf>,
     /// Осталось на месте, потому что корзины здесь нет.
     pub no_bin: Vec<PathBuf>,
+    /// Осталось на прежнем месте, хотя должно было уйти: возможно, файл занят.
+    pub stuck: Vec<PathBuf>,
     /// Все удавшиеся пути, их выделит список.
     pub made: Vec<PathBuf>,
     pub error: Option<String>,
@@ -118,12 +124,13 @@ enum Way {
     Move,
     Copy,
     New,
+    NewFile,
     Erase,
 }
 
 /// Одна просьба к Windows.
 struct Request {
-    /// Что взять; для новой папки — её будущий путь.
+    /// Что взять; для новой папки или файла — будущий путь.
     from: PathBuf,
     /// Папка и имя назначения; `None` — удалить.
     to: Option<(PathBuf, OsString)>,
@@ -179,9 +186,20 @@ fn requests(work: Work) -> Vec<Request> {
         Work::Recycle(from) => away(from, Way::Move),
         Work::Erase(from) => away(from, Way::Erase),
         Work::NewFolder(to) => {
-            let name = free_name(&to);
+            let name = free_name(&to, tr("Новая папка", "New folder"), "");
             vec![Request { from: to.join(&name), to: Some((to, name)), way: Way::New, undo: None }]
         }
+        Work::NewFile(to) => {
+            let name = free_name(&to, tr("Новый текстовый файл", "New text file"), ".txt");
+            vec![Request { from: to.join(&name), to: Some((to, name)), way: Way::NewFile, undo: None }]
+        }
+        Work::Sync(list) => list
+            .into_iter()
+            .filter_map(|(from, to)| {
+                let name = from.file_name()?.to_owned();
+                Some(Request { from, to: Some((to, name)), way: Way::Copy, undo: None })
+            })
+            .collect(),
         Work::Undo(steps) => steps
             .into_iter()
             .rev()
@@ -196,9 +214,9 @@ fn requests(work: Work) -> Vec<Request> {
     }
 }
 
-/// «Новая папка», а если такая уже есть — с номером, как в Проводнике.
-fn free_name(folder: &Path) -> OsString {
-    let names = std::iter::once(tr("Новая папка", "New folder").to_owned()).chain((2..).map(|n| say!("Новая папка ({n})", "New folder ({n})")));
+/// Это имя, а если такое уже есть — с номером, как в Проводнике: «Новая папка (2)».
+pub fn free_name(folder: &Path, name: &str, extension: &str) -> OsString {
+    let names = std::iter::once(format!("{name}{extension}")).chain((2..).map(|n| format!("{name} ({n}){extension}")));
     names.map(OsString::from).find(|name| !exists(&folder.join(name))).unwrap_or_default()
 }
 
@@ -230,7 +248,7 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
             // Копия рядом с оригиналом получает новое имя.
             let beside = |r: &Request| {
                 let near = r.to.as_ref().is_some_and(|(to, _)| r.from.parent() == Some(to));
-                matches!(r.way, Way::Copy | Way::New) && near
+                matches!(r.way, Way::Copy | Way::New | Way::NewFile) && near
             };
             if requests.iter().any(beside) {
                 flags |= FOF_RENAMEONCOLLISION;
@@ -292,6 +310,8 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
             _ => {
                 if log.no_bin && request.to.is_none() && !gone {
                     outcome.no_bin.push(request.from);
+                } else if matches!(request.way, Way::Move | Way::Erase) && !gone {
+                    outcome.stuck.push(request.from);
                 }
                 outcome.left.extend(request.undo);
             }
@@ -329,10 +349,11 @@ unsafe fn add(
         let shell = |path: &Path| {
             SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(path.as_os_str()), None::<&IBindCtx>)
         };
-        if let (Way::New, Some((folder, name))) = (request.way, &request.to) {
+        if let (Way::New | Way::NewFile, Some((folder, name))) = (request.way, &request.to) {
+            let kind = if request.way == Way::New { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
             let name = HSTRING::from(name.as_os_str());
-            operation.NewItem(&shell(folder)?, FILE_ATTRIBUTE_DIRECTORY.0, &name, PCWSTR::null(), sink)?;
-            // Новая папка всегда одна, путь к ней узнаем из ответа.
+            operation.NewItem(&shell(folder)?, kind.0, &name, PCWSTR::null(), sink)?;
+            // Новое всегда одно, путь к нему узнаем из ответа.
             return Ok(PathBuf::new());
         }
         let item = shell(&request.from)?;

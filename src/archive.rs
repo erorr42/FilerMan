@@ -1,4 +1,4 @@
-//! Архивы ZIP: что внутри и как это достать. Сам архив никогда не меняется.
+//! Архивы ZIP: что внутри и как это достать. Сам архив никогда не меняется, новые делает `pack`.
 //!
 //! Путь внутри архива выглядит как обычный: `C:\фото.zip\лето\море.jpg`.
 
@@ -20,16 +20,17 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::WindowsProgramming::DosDateTimeToFileTime;
 
+use crate::dialog::Progress;
 use crate::folder::{Entry, Known};
 use crate::lang::{say, tr};
 
 /// Оглавление больше этого бывает только у испорченных архивов.
 const MOST: u64 = 1 << 30;
-const END: u32 = 0x0605_4b50;
-const END64: u32 = 0x0606_4b50;
-const LOCATOR64: u32 = 0x0706_4b50;
-const ITEM: u32 = 0x0201_4b50;
-const LOCAL: u32 = 0x0403_4b50;
+pub const END: u32 = 0x0605_4b50;
+pub const END64: u32 = 0x0606_4b50;
+pub const LOCATOR64: u32 = 0x0706_4b50;
+pub const ITEM: u32 = 0x0201_4b50;
+pub const LOCAL: u32 = 0x0403_4b50;
 
 struct Item {
     /// Путь внутри архива: через `\`, без черты в начале и в конце.
@@ -138,7 +139,7 @@ impl Zip {
                 let Some(rest) = under(&item.name, &base) else { continue };
                 found = true;
                 let place = rest.split('\\').filter(|part| !part.is_empty()).fold(top.clone(), |path, part| path.join(safe(part)));
-                self.unpack(&mut file, item, &place, mark.as_deref())
+                self.unpack(&mut file, item, &place, mark.as_deref(), &Progress::default())
                     .map_err(|error| format!("{}: {error}", item.name))?;
             }
             if !found {
@@ -147,6 +148,33 @@ impl Zip {
             result.push(top);
         }
         Ok(result)
+    }
+
+    /// Достаёт в новую папку `to` всё, что лежит в папке `inner`; пустая строка — весь архив.
+    pub fn extract_all(&self, inner: &str, to: &Path, progress: &Progress) -> Result<(), String> {
+        let mut file = File::open(&self.path).map_err(|e| e.to_string())?;
+        let mark = std::fs::read(stream(&self.path)).ok();
+        let base = inner.to_lowercase();
+        std::fs::create_dir(to).map_err(|e| e.to_string())?;
+        for item in &self.items {
+            let Some(rest) = under(&item.name, &base) else { continue };
+            let place = rest.split('\\').filter(|part| !part.is_empty()).fold(to.to_owned(), |path, part| path.join(safe(part)));
+            self.unpack(&mut file, item, &place, mark.as_deref(), progress)
+                .map_err(|error| format!("{}: {error}", item.name))?;
+        }
+        Ok(())
+    }
+
+    /// Папка, в которой лежит всё остальное, если она такая одна.
+    pub fn only_folder(&self) -> Option<&str> {
+        let first = self.items.first()?.name.split('\\').next()?;
+        let same = |item: &Item| under(&item.name, &first.to_lowercase()).is_some_and(|rest| item.is_dir || !rest.is_empty());
+        self.items.iter().all(same).then_some(first)
+    }
+
+    /// Сколько места займёт всё, что внутри.
+    pub fn size(&self) -> u64 {
+        self.items.iter().fold(0, |sum, item| sum.saturating_add(item.size))
     }
 
     /// Небольшой файл целиком в память.
@@ -161,14 +189,14 @@ impl Zip {
         self.items.iter().map(|item| item.name.as_str())
     }
 
-    fn unpack(&self, file: &mut File, item: &Item, place: &Path, mark: Option<&[u8]>) -> Result<(), String> {
+    fn unpack(&self, file: &mut File, item: &Item, place: &Path, mark: Option<&[u8]>, progress: &Progress) -> Result<(), String> {
         let text = |e: std::io::Error| e.to_string();
         if item.is_dir {
             return std::fs::create_dir_all(place).map_err(text);
         }
         std::fs::create_dir_all(place.parent().unwrap_or(place)).map_err(text)?;
         let mut out = File::create(place).map_err(text)?;
-        copy(file, item, &mut out)?;
+        copy(file, item, &mut Counted { out: &mut out, progress })?;
         // Дата не так важна, чтобы из-за неё отказываться от файла.
         if let Some(time) = item.modified.checked_sub(116_444_736_000_000_000) {
             let _ = out.set_modified(UNIX_EPOCH + Duration::from_nanos(time.saturating_mul(100)));
@@ -179,6 +207,27 @@ impl Zip {
             let _ = std::fs::write(stream(place), mark);
         }
         Ok(())
+    }
+}
+
+/// Считает записанное и останавливается, когда просят.
+struct Counted<'a> {
+    out: &'a mut File,
+    progress: &'a Progress,
+}
+
+impl Write for Counted<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.progress.is_stopped() {
+            return Err(std::io::Error::other(tr("остановлено", "stopped")));
+        }
+        let length = self.out.write(bytes)?;
+        self.progress.add(length as u64);
+        Ok(length)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
     }
 }
 
@@ -207,7 +256,7 @@ fn under<'a>(name: &'a str, base: &str) -> Option<&'a str> {
 }
 
 /// Буквы, которых в имени файла Windows быть не может.
-fn safe(name: &str) -> String {
+pub fn safe(name: &str) -> String {
     let name: String = name.chars().map(|c| if "/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c }).collect();
     let trimmed = name.trim_end_matches([' ', '.']);
     if trimmed.is_empty() { "_".into() } else { trimmed.to_owned() }
@@ -378,7 +427,7 @@ fn copy(file: &mut File, item: &Item, out: &mut impl Write) -> Result<(), String
     Ok(())
 }
 
-static CRC: [u32; 256] = {
+pub static CRC: [u32; 256] = {
     let mut table = [0; 256];
     let mut n = 0;
     while n < 256 {

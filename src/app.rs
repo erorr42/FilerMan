@@ -16,12 +16,15 @@ use egui::{
 };
 
 use crate::archive;
+use crate::compare::Compare;
+use crate::dialog::{self, Progress};
 use crate::drag::{self, Over};
 use crate::inside;
 use crate::folder::{Entry, Known, SortBy, Watcher};
 use crate::format;
 use crate::icons::{self, IconId, Icons};
 use crate::lang::{Text, is_english, say, set_english, tr};
+use crate::locks::Holders;
 use crate::menu::{Answer, Menus, Ours, Target, What};
 use crate::names::{self, Names};
 use crate::ops::{self, Busy, Outcome, Step, Work};
@@ -31,10 +34,12 @@ use crate::prefs::Prefs;
 use crate::search::{self, Renew, Searcher};
 use crate::preview::{About, Ask, File, Preview, Turn};
 use crate::sizes::Sizes;
+use crate::sum::Sum;
 use crate::thumbs::{self, Thumbs};
+use crate::twins::Twins;
 use crate::update::Update;
 use crate::watch::Watch;
-use crate::{explorer, shell, shortcut, version};
+use crate::{explorer, pack, shell, shortcut, version};
 
 pub const ACCENT: Color32 = Color32::from_rgb(78, 140, 255);
 const ERROR: Color32 = Color32::from_rgb(215, 80, 70);
@@ -61,6 +66,7 @@ pub mod glyph {
     pub const SEARCH: &str = "\u{E721}";
     pub const EYE: &str = "\u{E890}";
     pub const GEAR: &str = "\u{E713}";
+    pub const COMPARE: &str = "\u{E8AB}";
     pub const CLEAR: &str = "\u{E711}";
     pub const COPY: &str = "\u{E8C8}";
     pub const MOVE: &str = "\u{E8DE}";
@@ -131,6 +137,57 @@ enum Action {
     Properties(On),
     /// Добавить папку в избранное или убрать оттуда.
     Star(PathBuf),
+    /// Пустой текстовый файл в открытой папке.
+    NewFile,
+    /// Сложить выделенное в архив.
+    Pack,
+    /// Достать из архива всё.
+    Unpack(PathBuf),
+    /// Остановить архивирование или распаковку.
+    StopTask,
+    /// Кто держит выделенное.
+    Holders,
+    Sum(PathBuf),
+    /// Сравнить папки в двух панелях.
+    Compare,
+    /// Найти одинаковые файлы в этой папке.
+    Twins(PathBuf),
+    Terminal(PathBuf),
+}
+
+/// Окошко с отчётом поверх списка.
+pub enum Tool {
+    Holders(Holders),
+    Sum(Sum),
+    Compare(Compare),
+    Twins(Twins),
+}
+
+impl Tool {
+    fn ui(&mut self, ctx: &egui::Context) -> Option<dialog::Ask> {
+        match self {
+            Self::Holders(tool) => tool.ui(ctx),
+            Self::Sum(tool) => tool.ui(ctx),
+            Self::Compare(tool) => tool.ui(ctx),
+            Self::Twins(tool) => tool.ui(ctx),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_working(&self) -> bool {
+        match self {
+            Self::Holders(tool) => tool.is_working(),
+            Self::Sum(tool) => tool.is_working(),
+            Self::Compare(tool) => tool.is_working(),
+            Self::Twins(tool) => tool.is_working(),
+        }
+    }
+}
+
+/// Долгая работа с архивом: её ход виден внизу, и её можно остановить.
+struct Task {
+    title: &'static str,
+    progress: Arc<Progress>,
 }
 
 /// Где идёт поиск.
@@ -216,6 +273,8 @@ struct Finished {
     from: (usize, u64, Option<OsString>),
     /// Вырезанное вставлено: буфер больше не нужен.
     clear: bool,
+    /// Закончилась работа с архивом.
+    task: bool,
 }
 
 struct Message {
@@ -262,6 +321,8 @@ pub struct App {
     rename: Option<Rename>,
     /// Окошко с новыми именами сразу для многих файлов.
     names: Option<Names>,
+    pub tool: Option<Tool>,
+    task: Option<Task>,
     /// Новая папка, которая вот-вот появится в списке: панель, вкладка и имя.
     naming: Option<(usize, u64, OsString)>,
     menus: Menus,
@@ -287,6 +348,8 @@ pub struct App {
     pub opened: Vec<PathBuf>,
     #[cfg(test)]
     pub clipboard: Option<(Vec<PathBuf>, bool)>,
+    #[cfg(test)]
+    pub terminals: Vec<PathBuf>,
     #[cfg(test)]
     pub binned: Vec<Step>,
     #[cfg(test)]
@@ -336,6 +399,8 @@ impl App {
             history: Vec::new(),
             rename: None,
             names: None,
+            tool: None,
+            task: None,
             naming: None,
             menus: Menus::new(),
             focus_at: Pos2::ZERO,
@@ -355,6 +420,8 @@ impl App {
             opened: Vec::new(),
             #[cfg(test)]
             clipboard: None,
+            #[cfg(test)]
+            terminals: Vec::new(),
             #[cfg(test)]
             binned: Vec::new(),
             #[cfg(test)]
@@ -479,6 +546,7 @@ impl App {
         self.preview_ui(&ctx, rest_of(all));
         self.confirm_ui(&ctx, all);
         self.names_ui(&ctx);
+        self.tool_ui(&ctx);
         // Строка исчезла или открыта другая папка: править больше нечего.
         self.rename.take_if(|rename| !rename.drawn && !rename.fresh);
         for action in std::mem::take(&mut self.actions) {
@@ -635,7 +703,7 @@ impl App {
         self.message = None;
         let changes = matches!(
             action,
-            Action::Rename | Action::Recycle | Action::Erase | Action::NewFolder | Action::Paste
+            Action::Rename | Action::Recycle | Action::Erase | Action::NewFolder | Action::NewFile | Action::Paste | Action::Pack
                 | Action::ToOther { cut: true } | Action::Clip { cut: true }
                 | Action::System(On::Selected { .. } | On::Inside) | Action::Properties(On::Selected { .. } | On::Inside)
         );
@@ -727,14 +795,15 @@ impl App {
                     self.start(ctx, Work::Recycle(paths), true);
                 }
             }
-            Action::NewFolder if self.pane().tab().disk.is_some() => {
-                self.fail(tr("Здесь результаты поиска. Чтобы создать папку, откройте нужное место", "These are search results. Open the place where you want the new folder").into());
+            Action::NewFolder | Action::NewFile if self.pane().tab().disk.is_some() => {
+                self.fail(tr("Здесь результаты поиска. Откройте папку, в которой это нужно создать", "These are search results. Open the folder where you want to create it").into());
             }
-            Action::NewFolder => {
-                // Среди отобранных по имени новая папка не была бы видна.
+            Action::NewFolder | Action::NewFile => {
+                // Среди отобранных по имени новое не было бы видно.
                 self.pane().clear_filter();
                 let to = self.pane().tab().path.clone();
-                self.start(ctx, Work::NewFolder(to), true);
+                let work = if matches!(action, Action::NewFolder) { Work::NewFolder(to) } else { Work::NewFile(to) };
+                self.start(ctx, work, true);
             }
             Action::Erase => {
                 let paths = self.selected_paths();
@@ -748,6 +817,50 @@ impl App {
                 }
             }
             Action::Undo => self.undo(ctx),
+            Action::Pack => {
+                let paths = self.selected_paths();
+                let Some(first) = paths.first() else { return };
+                let what = if paths.len() == 1 { name_of(first) } else { format::count(paths.len(), OBJECTS) };
+                let words = [tr("Создан архив", "Archive created"), tr("создание архива", "creating an archive")];
+                self.run_task(ctx, tr("Сжимаю", "Compressing"), words, what, move |progress| pack::pack(&paths, progress));
+            }
+            Action::Unpack(path) => {
+                let words = [tr("Распаковано", "Extracted"), tr("распаковка", "extracting")];
+                self.run_task(ctx, tr("Распаковываю", "Extracting"), words, name_of(&path), move |progress| pack::unpack(&path, progress));
+            }
+            Action::StopTask => {
+                if let Some(task) = &self.task {
+                    task.progress.stop();
+                }
+            }
+            Action::Holders => {
+                let paths = self.selected_paths();
+                if !paths.is_empty() {
+                    self.tool = Some(Tool::Holders(Holders::start(ctx, paths)));
+                }
+            }
+            Action::Sum(path) => self.tool = Some(Tool::Sum(Sum::start(ctx, path))),
+            Action::Compare => {
+                if !self.two {
+                    return self.fail(tr("Откройте вторую панель, а в ней папку для сравнения", "Open the second pane with the folder to compare").into());
+                }
+                let tabs = [self.panes[0].tab(), self.panes[1].tab()];
+                if tabs.iter().any(|tab| tab.zip || tab.disk.is_some()) {
+                    return self.fail(tr("Сравнить можно только две обычные папки, не архив и не поиск", "Only two ordinary folders can be compared, not an archive or a search").into());
+                }
+                match Compare::start(ctx, tabs[0].path.clone(), tabs[1].path.clone()) {
+                    Ok(tool) => self.tool = Some(Tool::Compare(tool)),
+                    Err(error) => self.fail(error),
+                }
+            }
+            Action::Twins(path) => match Twins::start(ctx, path, self.pane().view.hidden) {
+                Ok(tool) => self.tool = Some(Tool::Twins(tool)),
+                Err(error) => self.fail(error),
+            },
+            #[cfg(test)]
+            Action::Terminal(path) => self.terminals.push(path),
+            #[cfg(not(test))]
+            Action::Terminal(path) => self.in_background(ctx, move |window| shell::terminal(window, &path)),
             Action::Language(english) => {
                 set_english(english);
                 self.message = None;
@@ -914,6 +1027,11 @@ impl App {
             Work::Recycle(paths) => ([tr("В корзине", "In the Recycle Bin"), tr("удаление", "deleting")], &paths[..]),
             Work::Erase(paths) => ([ERASED.get(), ""], &paths[..]),
             Work::NewFolder(to) => ([tr("Создана папка", "Folder created"), tr("создание папки", "creating a folder")], std::slice::from_ref(to)),
+            Work::NewFile(to) => ([tr("Создан файл", "File created"), tr("создание файла", "creating a file")], std::slice::from_ref(to)),
+            Work::Sync(list) => {
+                many = list.iter().map(|(from, _)| from.clone()).collect();
+                ([tr("Скопировано", "Copied"), tr("копирование", "copying")], &many[..])
+            }
             Work::Undo(_) => return,
         };
         let what = match paths {
@@ -933,7 +1051,7 @@ impl App {
     ) {
         let tab = self.panes[self.active].tab();
         let from = (self.active, tab.id, tab.neighbour());
-        let new = matches!(work, Work::NewFolder(_));
+        let new = matches!(work, Work::NewFolder(_) | Work::NewFile(_));
         let undo = matches!(work, Work::Undo(_));
         let clear = match (&work, self.read_clipboard()) {
             (Work::Move(paths, _), Some((clip, true))) => *paths == clip,
@@ -943,20 +1061,66 @@ impl App {
         let window = self.window.load(Ordering::Relaxed);
         let started = Instant::now();
         // Переименовать или убрать папку Windows не даст, пока мы следим за папкой внутри неё.
-        let pause = (!matches!(work, Work::Copy(..) | Work::NewFolder(_))).then(|| self.watch.pause());
+        let pause = (!matches!(work, Work::Copy(..) | Work::Sync(_) | Work::NewFolder(_) | Work::NewFile(_))).then(|| self.watch.pause());
         busy.begin();
         std::thread::spawn(move || {
             pause.iter().for_each(|pause| pause.wait());
             let outcome = ops::run(window, work, cfg!(test));
             drop(pause);
-            let _ = done.send(Finished { outcome, words, what, undo, select, new, started, from, clear });
+            let _ = done.send(Finished { outcome, words, what, undo, select, new, started, from, clear, task: false });
             busy.end();
             ctx.request_repaint();
         });
     }
 
+    /// Долгая работа с архивом. Одновременно идёт только одна.
+    fn run_task(
+        &mut self,
+        ctx: &egui::Context,
+        title: &'static str,
+        words: [&'static str; 2],
+        what: String,
+        work: impl FnOnce(&Progress) -> Outcome + Send + 'static,
+    ) {
+        if self.task.is_some() {
+            return self.fail(tr("Сначала дождитесь конца работы с прошлым архивом", "Wait for the previous archive to finish first").into());
+        }
+        let progress = Arc::new(Progress::default());
+        self.task = Some(Task { title, progress: Arc::clone(&progress) });
+        let from = (self.active, self.panes[self.active].tab().id, None);
+        let (ctx, done, busy) = (ctx.clone(), self.finished.0.clone(), Arc::clone(&self.busy));
+        let started = Instant::now();
+        busy.begin();
+        std::thread::spawn(move || {
+            let outcome = work(&progress);
+            let _ = done.send(Finished { outcome, words, what, undo: false, select: true, new: false, started, from, clear: false, task: true });
+            busy.end();
+            ctx.request_repaint();
+        });
+    }
+
+    fn tool_ui(&mut self, ctx: &egui::Context) {
+        let Some(ask) = self.tool.as_mut().and_then(|tool| tool.ui(ctx)) else { return };
+        match ask {
+            dialog::Ask::Close => self.tool = None,
+            dialog::Ask::Work(work) => {
+                self.tool = None;
+                self.actions.push(Action::Work(work, false));
+            }
+            dialog::Ask::Show(path) => self.actions.push(Action::ShowInExplorer(path)),
+            dialog::Ask::Fail(text) => {
+                self.tool = None;
+                self.fail(text);
+            }
+        }
+        ctx.request_repaint();
+    }
+
     fn finish(&mut self, ctx: &egui::Context, done: Finished) {
         let Finished { outcome, words, mut what, undo, .. } = done;
+        if done.task {
+            self.task = None;
+        }
         #[cfg(test)]
         self.binned.extend(outcome.steps.iter().filter(|_| undo).cloned());
         for step in outcome.steps.iter().chain(&outcome.left) {
@@ -968,11 +1132,12 @@ impl App {
         let erased = outcome.erased.len();
         let removed = !undo && (erased > 0 || outcome.steps.iter().any(|step| step.original.is_some()));
         let worked = !outcome.steps.is_empty() || outcome.replaced > 0 || erased > 0;
-        if let ([made], true) = (&outcome.made[..], done.new) {
+        if let ([made], true) = (&outcome.made[..], done.new || done.task) {
             what = name_of(made);
             let (pane, tab, _) = done.from;
-            self.naming = made.file_name().map(|name| (pane, tab, name.to_owned()));
+            self.naming = made.file_name().filter(|_| done.new).map(|name| (pane, tab, name.to_owned()));
         }
+        let stuck = outcome.stuck;
         // Корзины не нашлось, и Windows спросила об удалении сама.
         let past = !undo && erased > 0 && outcome.steps.is_empty();
         let mut text = format!("{}: {what}", if past { ERASED.get() } else { words[0] });
@@ -1006,6 +1171,10 @@ impl App {
             None if worked => self.tell(text),
             // Пользователь сам отказался в окне Windows.
             None => self.tell(tr("Ничего не изменилось", "Nothing has changed").into()),
+        }
+        if !ask && !stuck.is_empty() {
+            // Чаще всего файл просто открыт в другой программе: тогда скажем, в какой.
+            self.in_background(ctx, move |_| crate::locks::blame(&stuck).map_or(Ok(()), Err));
         }
         if done.clear && worked {
             self.clear_clipboard();
@@ -1127,7 +1296,7 @@ impl App {
 
     /// Открыто окошко, которому принадлежат все щелчки и клавиши.
     fn is_asking(&self) -> bool {
-        self.confirm.is_some() || self.names.is_some()
+        self.confirm.is_some() || self.names.is_some() || self.tool.is_some()
     }
 
     /// Новая папка появилась в списке: предлагает дать ей имя.
@@ -1297,6 +1466,9 @@ impl App {
             }
             return;
         }
+        if self.tool.is_some() {
+            return;
+        }
         if self.rename.is_some() {
             if pressed(none, Key::Enter) {
                 self.commit_rename(true);
@@ -1353,6 +1525,9 @@ impl App {
         }
         if pressed(ctrl | Modifiers::SHIFT, Key::F) {
             self.actions.push(Action::Seek(self.active, Where::Disk));
+        }
+        if pressed(ctrl, Key::D) {
+            self.actions.push(Action::Compare);
         }
         if pressed(ctrl, Key::G) {
             self.actions.push(Action::Seek(self.active, Where::Inside));
@@ -1680,6 +1855,9 @@ impl App {
                 two_panes_sign(ui, two.rect.center(), self.two);
                 if two.clicked() {
                     self.two = !self.two;
+                }
+                if self.two && tool(ui, true, false, glyph::COMPARE, tr("Сравнить папки в панелях (Ctrl+D)", "Compare the folders in the panes (Ctrl+D)")).clicked() {
+                    self.actions.push(Action::Compare);
                 }
                 let pane = &mut self.panes[self.active];
                 let hint = tr("Показывать скрытые файлы (Ctrl+H)", "Show hidden files (Ctrl+H)");
@@ -2063,6 +2241,9 @@ impl App {
                 if ui.button(tr("Новая папка", "New folder")).clicked() {
                     self.actions.push(Action::NewFolder);
                 }
+                if ui.button(tr("Новый текстовый файл", "New text file")).clicked() {
+                    self.actions.push(Action::NewFile);
+                }
                 if ui.button(tr("Вставить", "Paste")).clicked() {
                     self.actions.push(Action::Paste);
                 }
@@ -2082,6 +2263,9 @@ impl App {
                 if here {
                     let path = &self.panes[n].tab().path;
                     star_menu(ui, &mut self.actions, path, self.favorites.contains(path));
+                    if !self.panes[n].tab().zip {
+                        ui.menu_button(MORE.get(), |ui| more_folder_menu(ui, &mut self.actions, path));
+                    }
                     ui.separator();
                     system_menu(ui, &mut self.actions, On::Inside);
                 }
@@ -2372,7 +2556,7 @@ impl App {
                 if found && ui.button(REVEAL.get()).clicked() {
                     self.actions.push(Action::Reveal(n, path.clone()));
                 }
-                common_menu(ui, &mut self.actions, &path, Some(one));
+                common_menu(ui, &mut self.actions, &path, Some(one), Kind { is_dir: false, in_zip });
             });
         }
         if response.clicked() || response.secondary_clicked() || response.middle_clicked() {
@@ -2452,6 +2636,13 @@ impl App {
             button(!self.history.is_empty(), glyph::UNDO, tr("Отменить", "Undo"), &hint, Action::Undo);
             if self.busy.is_closing() {
                 ui.label(tr("Закончу с файлами и закроюсь", "Will close when the files are done"));
+            } else if let Some(task) = &self.task {
+                let percent = task.progress.part().map_or(0.0, |part| part * 100.0);
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+                ui.label(format!("{}… {percent:.0}%", task.title));
+                if ui.button(tr("Остановить", "Stop")).clicked() {
+                    self.actions.push(Action::StopTask);
+                }
             } else if self.busy.is_busy() {
                 ui.label(tr("Работаю с файлами…", "Working with files…"));
             }
@@ -2916,7 +3107,7 @@ fn folder_menu(
         if found && ui.button(REVEAL.get()).clicked() {
             actions.push(Action::Reveal(n, path.to_owned()));
         }
-        common_menu(ui, actions, path, edit);
+        common_menu(ui, actions, path, edit, Kind { is_dir: true, in_zip: archive::is_inside(path) });
     });
 }
 
@@ -2930,7 +3121,35 @@ fn star_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path, starred: bool)
     }
 }
 
-fn common_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path, edit: Option<bool>) {
+/// На чём открыли меню.
+#[derive(Clone, Copy)]
+struct Kind {
+    is_dir: bool,
+    in_zip: bool,
+}
+
+/// То, что нужно реже.
+fn more_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path, edit: Option<bool>, is_dir: bool) {
+    if edit.is_some() && ui.button(tr("Кто держит файл", "Who holds the file")).clicked() {
+        actions.push(Action::Holders);
+    }
+    if is_dir {
+        more_folder_menu(ui, actions, path);
+    } else if ui.button(tr("Контрольная сумма SHA-256", "SHA-256 checksum")).clicked() {
+        actions.push(Action::Sum(path.to_owned()));
+    }
+}
+
+fn more_folder_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path) {
+    if ui.button(tr("Найти одинаковые файлы", "Find identical files")).clicked() {
+        actions.push(Action::Twins(path.to_owned()));
+    }
+    if ui.button(tr("Открыть терминал здесь", "Open a terminal here")).clicked() {
+        actions.push(Action::Terminal(path.to_owned()));
+    }
+}
+
+fn common_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path, edit: Option<bool>, kind: Kind) {
     ui.separator();
     if let Some(one) = edit {
         if one && ui.button(tr("Просмотр (Пробел)", "Preview (Space)")).clicked() {
@@ -2952,6 +3171,17 @@ fn common_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path, edit: Option
             actions.push(Action::Erase);
         }
         ui.separator();
+        if !kind.in_zip {
+            if !kind.is_dir && archive::is_zip(path) && ui.button(tr("Распаковать", "Extract")).clicked() {
+                actions.push(Action::Unpack(path.to_owned()));
+            }
+            if ui.button(tr("Сжать в архив ZIP", "Compress to a ZIP archive")).clicked() {
+                actions.push(Action::Pack);
+            }
+        }
+    }
+    if !kind.in_zip {
+        ui.menu_button(MORE.get(), |ui| more_menu(ui, actions, path, edit, kind.is_dir));
     }
     if ui.button(tr("Показать в Проводнике", "Show in Explorer")).clicked() {
         actions.push(Action::ShowInExplorer(path.to_owned()));
@@ -2977,6 +3207,7 @@ fn system_menu(ui: &mut Ui, actions: &mut Vec<Action>, on: On) {
 
 const READ_ONLY: Text = Text("Внутри архива ничего менять нельзя. Скопируйте файлы в обычную папку", "Nothing can be changed inside an archive. Copy the files to an ordinary folder");
 const ERASED: Text = Text("Удалено насовсем", "Deleted permanently");
+const MORE: Text = Text("Ещё", "More");
 const REVEAL: Text = Text("Открыть папку с этим файлом", "Open the folder with this file");
 
 /// «Диск C»; у сетевой папки буквы нет.

@@ -87,12 +87,16 @@ impl Harness {
                 p.tab().listing.is_reading() || self.app.sizes.is_counting(&p.tab().path)
             };
             let opening = self.app.preview.as_ref().is_some_and(|p| p.is_loading());
-            if !working && !opening && !self.app.panes.iter().any(busy) {
+            let asking = self.app.tool.as_ref().is_some_and(|tool| tool.is_working());
+            if !working && !opening && !asking && !self.app.panes.iter().any(busy) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        self.quiet(vec![]);
+        // Окошко встаёт посередине, только когда узнает свой новый размер.
+        for _ in 0..if self.app.tool.is_some() { 4 } else { 1 } {
+            self.quiet(vec![]);
+        }
     }
 
     fn close_preview(&mut self) {
@@ -860,6 +864,197 @@ fn makes_a_folder_and_names_it() {
     h.key(Key::Escape, Modifiers::NONE);
     assert_eq!(h.names(1), ["Новая папка"]);
     assert!(right.join("Новая папка").is_dir());
+}
+
+/// Щелчок по строке в «Ещё».
+fn more(h: &mut Harness, on: Pos2, text: &str) {
+    h.click_at(on, PointerButton::Secondary, 1);
+    let more = h.texts.iter().find(|(t, _)| t == "Ещё" || t == "More").unwrap_or_else(|| panic!("{:?}", h.texts)).1;
+    h.click_at(more, PointerButton::Primary, 1);
+    h.click(text);
+}
+
+#[test]
+fn makes_a_text_file_and_opens_a_terminal() {
+    let (_folder, left, right) = sample("new-file");
+    let mut h = Harness::new(&left, &right);
+    let empty = h.position("Папка пуста") + Vec2::new(0.0, 60.0);
+    h.click_at(empty, PointerButton::Secondary, 1);
+    h.click("Новый текстовый файл");
+    assert!(h.shows("Создан файл: Новый текстовый файл.txt"), "{:?}", h.texts);
+    h.write("заметка");
+    h.key(Key::Enter, Modifiers::NONE);
+    // Правится только имя, расширение остаётся.
+    assert_eq!(h.names(1), ["заметка.txt"]);
+    assert_eq!(std::fs::metadata(right.join("заметка.txt")).unwrap().len(), 0);
+    let empty = Pos2::new(h.position("заметка.txt").x, SIZE.y - 200.0);
+    more(&mut h, empty, "Открыть терминал здесь");
+    let album = h.position("Альбом");
+    more(&mut h, album, "Открыть терминал здесь");
+    assert_eq!(h.app.terminals, [right.clone(), left.join("Альбом")]);
+}
+
+#[test]
+fn makes_an_archive_and_unpacks_it() {
+    let (_folder, left, right) = sample("pack-ui");
+    let mut h = Harness::new(&left, &right);
+    h.click_at(h.position("кот.jpg"), PointerButton::Secondary, 1);
+    assert!(!h.shows("Распаковать"));
+    h.click("Сжать в архив ZIP");
+    assert!(h.shows("Создан архив: кот.zip"), "{:?}", h.texts);
+    assert_eq!(h.selected(0), Some("кот.zip"));
+    h.click_at(h.position("кот.zip"), PointerButton::Secondary, 1);
+    h.click("Распаковать");
+    assert!(h.shows("Распаковано: кот"), "{:?}", h.texts);
+    assert_eq!(std::fs::metadata(left.join("кот\\кот.jpg")).unwrap().len(), 200_000);
+    // Отмена убирает то, что появилось.
+    h.key(Key::Z, Modifiers::CTRL);
+    assert!(!left.join("кот").exists() && left.join("кот.zip").exists());
+    let outcome = crate::ops::Outcome { steps: std::mem::take(&mut h.app.binned), ..Default::default() };
+    crate::ops::tests::clean_bin(&outcome);
+    // Внутри архива новых архивов не делают.
+    h.double_click("кот.zip");
+    h.click_at(h.position("кот.jpg"), PointerButton::Secondary, 1);
+    assert!(!h.shows("Сжать в архив ZIP") && !h.shows("Ещё"), "{:?}", h.texts);
+}
+
+#[test]
+fn brings_the_other_folder_up_to_date() {
+    let (_folder, left, right) = sample("compare-ui");
+    std::fs::create_dir_all(right.join("Альбом")).unwrap();
+    std::fs::write(left.join("Альбом\\новое.txt"), "1").unwrap();
+    std::fs::write(right.join("только справа.txt"), "2").unwrap();
+    let mut h = Harness::new(&left, &right);
+    h.key(Key::D, Modifiers::CTRL);
+    assert!(h.shows("Сравнение папок") && h.shows("Отличий: 7. Одинаковых файлов: 0"), "{:?}", h.texts);
+    // Снятая отметка: этот файл не копируется.
+    let row = h.texts.iter().rfind(|(text, _)| text == "кот.jpg").unwrap().1;
+    h.click_at(row, PointerButton::Primary, 1);
+    h.click("Докопировать вправо: 5");
+    assert!(!h.shows("Сравнение папок") && h.shows("Скопировано: 5 объектов"), "{:?}", h.texts);
+    assert_eq!(std::fs::read(right.join("Альбом\\новое.txt")).unwrap(), b"1");
+    assert!(right.join("Альбом\\Лето").is_dir() && right.join("Отчёт 2.txt").exists());
+    assert!(!right.join("кот.jpg").exists() && !left.join("только справа.txt").exists());
+
+    // Кнопка есть только при двух панелях, а сравнивать папку с её же частью нельзя.
+    h.double_click("Альбом");
+    h.app.panes[1].open_tab(left.clone());
+    h.settle();
+    h.key(Key::D, Modifiers::CTRL);
+    assert!(h.shows("Одна из этих папок лежит внутри другой"), "{:?}", h.texts);
+}
+
+#[test]
+fn finds_copies_and_keeps_one() {
+    let (folder, left, right) = sample("twins-ui");
+    folder.file("слева/Альбом/кот (2).jpg", 200_000);
+    folder.file("слева/Альбом/Лето/котик.jpg", 200_000);
+    let mut h = Harness::new(&left, &right);
+    let empty = Pos2::new(h.position("кот.jpg").x, SIZE.y - 200.0);
+    more(&mut h, empty, "Найти одинаковые файлы");
+    assert!(h.shows("3 × 195 КБ"), "{:?}", h.texts);
+    h.click("Отметить лишние");
+    // Последнюю копию отметить нельзя.
+    let last = h.texts.iter().rfind(|(text, _)| text == "кот.jpg").unwrap().1;
+    h.click_at(last, PointerButton::Primary, 1);
+    h.click("В корзину: 2, 391 КБ");
+    assert!(left.join("кот.jpg").exists() && !left.join("Альбом\\кот (2).jpg").exists());
+    assert!(!left.join("Альбом\\Лето\\котик.jpg").exists() && h.shows("В корзине: 2 объекта"), "{:?}", h.texts);
+    h.key(Key::Z, Modifiers::CTRL);
+    assert!(left.join("Альбом\\кот (2).jpg").exists());
+}
+
+#[test]
+fn shows_the_checksum() {
+    let (_folder, left, right) = sample("sum-ui");
+    std::fs::write(left.join("abc.txt"), "abc").unwrap();
+    let mut h = Harness::new(&left, &right);
+    let file = h.position("abc.txt");
+    more(&mut h, file, "Контрольная сумма SHA-256");
+    let sum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert!(h.shows(sum), "{:?}", h.texts);
+    h.click("Скопировать");
+    assert_eq!(h.copied, [sum]);
+    // Поиск в списке в это время не начинается.
+    h.write("zz");
+    assert!(h.app.panes[0].tab().filter.is_empty());
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(!h.shows(sum));
+}
+
+#[test]
+fn tells_who_holds_the_file() {
+    let (folder, _, right) = sample("holders-ui");
+    let (mut child, exe) = crate::locks::tests::run_from(&folder);
+    let mut h = Harness::new(exe.parent().unwrap(), &right);
+    h.click("занят.exe");
+    h.key(Key::Delete, Modifiers::NONE);
+    let told = |h: &Harness| h.texts.iter().any(|(text, _)| text.starts_with("Не вышло: «занят.exe» держит"));
+    h.wait("кто держит", told);
+    assert!(exe.exists());
+    let file = h.position("занят.exe");
+    more(&mut h, file, "Кто держит файл");
+    assert!(h.shows("Кто держит «занят.exe»"), "{:?}", h.texts);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    h.click("Проверить снова");
+    assert!(h.shows("Файл никем не занят: его можно удалять и перемещать."), "{:?}", h.texts);
+}
+
+/// Окошки по-английски и картинки с ними: `cargo test -- --ignored tests::tool_pictures`, папка в FILER_SHOT.
+#[test]
+#[ignore = "рисует картинки, а не проверяет"]
+fn tool_pictures() {
+    let out = std::path::absolute(std::env::var("FILER_SHOT").unwrap()).unwrap();
+    let (folder, left, right) = sample("tool-pictures");
+    folder.file("слева/Альбом/кот (2).jpg", 200_000);
+    folder.file("справа/Отчёт 2.txt", 12);
+    folder.file("справа/смета.xlsx", 40_000);
+    let (mut child, _) = crate::locks::tests::run_from(&folder);
+    crate::lang::set_english(std::env::var_os("FILER_ENGLISH").is_some());
+    for (theme, prefix) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
+        for name in ["compare", "twins", "sum", "holders", "menu"] {
+            let mut h = Harness::fresh(&left, &right);
+            crate::use_windows_font(&h.ctx);
+            h.ctx.set_theme(theme);
+            let mut canvas = crate::raster::Canvas::default();
+            canvas.resize(SIZE.x as usize, SIZE.y as usize);
+            for i in 0..80 {
+                if i == 20 {
+                    let ctx = h.ctx.clone();
+                    use crate::app::Tool;
+                    h.app.tool = match name {
+                        "compare" => Some(Tool::Compare(crate::compare::Compare::start(&ctx, left.clone(), right.clone()).unwrap())),
+                        "twins" => Some(Tool::Twins(crate::twins::Twins::start(&ctx, left.clone(), true).unwrap())),
+                        "sum" => Some(Tool::Sum(crate::sum::Sum::start(&ctx, left.join("кот.jpg")))),
+                        "holders" => Some(Tool::Holders(crate::locks::Holders::start(&ctx, vec![folder.0.clone()]))),
+                        _ => None,
+                    };
+                }
+                let mut events = vec![];
+                if name == "menu" && i == 30 {
+                    let (pos, button, modifiers) = (h.position("кот.jpg"), PointerButton::Secondary, Modifiers::NONE);
+                    events.push(Event::PointerMoved(pos));
+                    events.extend([true, false].map(|pressed| Event::PointerButton { pos, button, pressed, modifiers }));
+                }
+                if name == "menu" && i == 40 {
+                    events.push(Event::PointerMoved(h.position(crate::lang::tr("Ещё", "More"))));
+                }
+                let mut output = h.frame(events);
+                canvas.update_textures(&output.textures_delta);
+                let shapes = h.ctx.tessellate(output.shapes, output.pixels_per_point);
+                canvas.paint(shapes, output.pixels_per_point);
+                canvas.free_textures(&output.textures_delta);
+                output.textures_delta.clear();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let mut ppm = format!("P6 {} {} 255\n", SIZE.x, SIZE.y).into_bytes();
+            ppm.extend(canvas.pixels().iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+            std::fs::write(out.join(format!("{prefix}-{name}.ppm")), ppm).unwrap();
+        }
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
 }
 
 /// Строка меню: такая же подпись есть и на кнопке внизу.

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use egui::{Align, Layout, RichText, ScrollArea, TextEdit, Ui};
 
-use crate::format;
+use crate::{dialog, format};
 use crate::lang::{say, tr};
 use crate::ops::check_name;
 
@@ -178,20 +178,9 @@ impl Names {
     pub fn ui(&mut self, ctx: &egui::Context) -> Option<Answer> {
         let mut answer = None;
         let before = self.rule.clone();
-        let visuals = ctx.global_style().visuals.clone();
-        let line = visuals.window_stroke.color;
-        let frame = egui::Frame::new()
-            .fill(visuals.window_fill)
-            .stroke(egui::Stroke::new(1.0, line))
-            .corner_radius(12.0)
-            .inner_margin(20.0);
-        let modal = egui::Modal::new(egui::Id::unique("names")).frame(frame).show(ctx, |ui| {
-            ui.set_width(600.0);
-            // Иначе в светлой теме пустые поля сливаются с окошком.
-            ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, line);
-            let count = format::count(self.items.len(), crate::app::OBJECTS);
-            ui.label(RichText::new(say!("Переименовать: {count}", "Rename: {count}")).size(17.0).strong());
-            ui.add_space(8.0);
+        let count = format::count(self.items.len(), crate::app::OBJECTS);
+        let title = say!("Переименовать: {count}", "Rename: {count}");
+        let closed = dialog::show(ctx, "names", 600.0, &title, |ui| {
             let field = |ui: &mut Ui, text: &mut String, width: f32| {
                 ui.add(TextEdit::singleline(text).desired_width(width).margin(egui::Vec2::new(8.0, 6.0)))
             };
@@ -259,7 +248,7 @@ impl Names {
             self.plan();
             ctx.request_repaint();
         }
-        if modal.should_close() {
+        if closed {
             answer.get_or_insert(Answer::Cancel);
         }
         answer
