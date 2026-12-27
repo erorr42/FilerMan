@@ -469,7 +469,7 @@ impl Pane {
         // Большие и новые обычно интереснее, поэтому они сразу сверху.
         self.view.descending = match self.view.sort == sort {
             true => !self.view.descending,
-            false => sort != SortBy::Name,
+            false => !matches!(sort, SortBy::Name | SortBy::Kind),
         };
         self.view.sort = sort;
         self.arrange_all();

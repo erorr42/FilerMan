@@ -11,6 +11,7 @@ mod gif;
 mod icons;
 mod lang;
 mod menu;
+mod names;
 mod ops;
 mod pane;
 mod places;

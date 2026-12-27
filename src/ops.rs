@@ -38,6 +38,8 @@ pub enum Work {
     Copy(Vec<PathBuf>, PathBuf),
     Move(Vec<PathBuf>, PathBuf),
     Rename(PathBuf, OsString),
+    /// Много новых имён сразу. Порядок важен: имя может освободиться по ходу дела.
+    Names(Vec<(PathBuf, OsString)>),
     Recycle(Vec<PathBuf>),
     /// Удалить мимо корзины. Согласие уже получено.
     Erase(Vec<PathBuf>),
@@ -167,6 +169,13 @@ fn requests(work: Work) -> Vec<Request> {
             }
             vec![Request { from, to, way: Way::Move, undo: None }]
         }
+        Work::Names(list) => list
+            .into_iter()
+            .filter_map(|(from, name)| {
+                let to = Some((from.parent()?.to_owned(), name));
+                Some(Request { from, to, way: Way::Move, undo: None })
+            })
+            .collect(),
         Work::Recycle(from) => away(from, Way::Move),
         Work::Erase(from) => away(from, Way::Erase),
         Work::NewFolder(to) => {
@@ -203,6 +212,8 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
     // Что занято до начала: заменённое отменить нельзя, и трогать его при отмене тоже.
     let mut taken = HashSet::new();
     let mut queued = Vec::new();
+    // Что к этому времени уже получит другое имя: сейчас оно занято, а к своей очереди свободно.
+    let mut freed = HashSet::new();
     // SAFETY: условия функции; строки живут дольше вызовов.
     let result: windows_core::Result<()> = unsafe {
         (|| {
@@ -230,7 +241,7 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
             }
             let sink: IFileOperationProgressSink = Sink { log: Rc::clone(&log), erase }.into();
             for request in requests {
-                if let Some(name) = occupied(&request) {
+                if let Some(name) = occupied(&request, &freed) {
                     outcome.error = Some(say!("Имя «{name}» здесь уже занято", "The name “{name}” is already taken here"));
                     outcome.left.extend(request.undo);
                     continue;
@@ -240,8 +251,11 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
                         let target = request.to.as_ref().map(|(to, name)| to.join(name));
                         let busy = target.is_some_and(|target| {
                             let same = lower(&target) == lower(&request.from);
-                            !taken.insert(lower(&target)) || !same && exists(&target)
+                            !taken.insert(lower(&target)) || !same && exists(&target) && !freed.contains(&lower(&target))
                         });
+                        if request.way == Way::Move {
+                            freed.insert(lower(&request.from));
+                        }
                         queued.push((request, key, busy));
                     }
                     Err(error) => {
@@ -296,11 +310,11 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
 }
 
 /// Переименование в занятое имя затёрло бы чужой файл. Смена только регистра букв не мешает.
-fn occupied(request: &Request) -> Option<String> {
+fn occupied(request: &Request, freed: &HashSet<String>) -> Option<String> {
     let (folder, name) = request.to.as_ref()?;
     let target = folder.join(name);
     let rename = request.way == Way::Move && request.from.parent() == Some(folder);
-    (rename && lower(&target) != lower(&request.from) && exists(&target))
+    (rename && lower(&target) != lower(&request.from) && exists(&target) && !freed.contains(&lower(&target)))
         .then(|| name.to_string_lossy().into())
 }
 
@@ -661,6 +675,23 @@ pub mod tests {
         std::fs::write(a.join("пёс.txt"), "пёс").unwrap();
         let done = go(Work::Rename(a.join("кот.txt"), "пёс.txt".into()));
         assert_eq!(read(&a.join("пёс.txt")), "пёс", "{done:?}");
+    }
+
+    #[test]
+    fn renames_a_chain_and_back() {
+        let folder = Folder::new("ops-names");
+        for n in 1..4 {
+            folder.file(&format!("{n}.txt"), n);
+        }
+        let file = |n: usize| folder.0.join(format!("{n}.txt"));
+        let sizes = || (1..5).map(|n| std::fs::metadata(file(n)).map_or(0, |m| m.len())).collect::<Vec<_>>();
+        let list = [(3, 4), (2, 3), (1, 2)].map(|(from, to)| (file(from), format!("{to}.txt").into()));
+        let outcome = go(Work::Names(list.to_vec()));
+        assert_eq!((outcome.steps.len(), outcome.replaced, &outcome.error), (3, 0, &None));
+        assert_eq!(sizes(), [0, 1, 2, 3]);
+        let back = undo(&outcome);
+        assert_eq!((back.left.len(), back.replaced, &back.error), (0, 0, &None));
+        assert_eq!(sizes(), [1, 2, 3, 0]);
     }
 
     #[test]

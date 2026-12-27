@@ -21,6 +21,7 @@ use crate::format;
 use crate::icons::{self, IconId, Icons};
 use crate::lang::{Text, is_english, say, set_english, tr};
 use crate::menu::{Answer, Menus, Ours, Target, What};
+use crate::names::{self, Names};
 use crate::ops::{self, Busy, Outcome, Step, Work};
 use crate::pane::{Pane, Tab, name_of};
 use crate::places::{self, Drives, Place};
@@ -85,7 +86,7 @@ const HISTORY: usize = 50;
 /// После долгой операции выделение не трогаем: человек уже занят другим.
 /// В тестах предела нет: на занятом компьютере и мелочь может длиться дольше.
 const SELECT_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 600 } else { 3 });
-const OBJECTS: format::Forms = (["объект", "объекта", "объектов"], ["item", "items"]);
+pub const OBJECTS: format::Forms = (["объект", "объекта", "объектов"], ["item", "items"]);
 const FILES: format::Forms = (["файл", "файла", "файлов"], ["file", "files"]);
 const FOLDERS: format::Forms = (["папка", "папки", "папок"], ["folder", "folders"]);
 /// Как часто проверять, не изменились ли открытые папки.
@@ -235,6 +236,8 @@ pub struct App {
     /// Что можно отменить, последнее в конце.
     history: Vec<(String, Vec<Step>)>,
     rename: Option<Rename>,
+    /// Окошко с новыми именами сразу для многих файлов.
+    names: Option<Names>,
     /// Новая папка, которая вот-вот появится в списке: панель, вкладка и имя.
     naming: Option<(usize, u64, OsString)>,
     menus: Menus,
@@ -307,6 +310,7 @@ impl App {
             finished: channel(),
             history: Vec::new(),
             rename: None,
+            names: None,
             naming: None,
             menus: Menus::new(),
             focus_at: Pos2::ZERO,
@@ -440,6 +444,7 @@ impl App {
         self.landing_ui(&ctx);
         self.preview_ui(&ctx, rest_of(all));
         self.confirm_ui(&ctx, all);
+        self.names_ui(&ctx);
         // Строка исчезла или открыта другая папка: править больше нечего.
         self.rename.take_if(|rename| !rename.drawn && !rename.fresh);
         for action in std::mem::take(&mut self.actions) {
@@ -786,10 +791,15 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context, work: Work, select: bool) {
+        let many: Vec<PathBuf>;
         let (words, paths) = match &work {
             Work::Copy(paths, _) => ([tr("Скопировано", "Copied"), tr("копирование", "copying")], &paths[..]),
             Work::Move(paths, _) => ([tr("Перемещено", "Moved"), tr("перемещение", "moving")], &paths[..]),
             Work::Rename(path, _) => ([tr("Переименовано", "Renamed"), tr("переименование", "renaming")], std::slice::from_ref(path)),
+            Work::Names(list) => {
+                many = list.iter().map(|(path, _)| path.clone()).collect();
+                ([tr("Переименовано", "Renamed"), tr("переименование", "renaming")], &many[..])
+            }
             Work::Recycle(paths) => ([tr("В корзине", "In the Recycle Bin"), tr("удаление", "deleting")], &paths[..]),
             Work::Erase(paths) => ([ERASED.get(), ""], &paths[..]),
             Work::NewFolder(to) => ([tr("Создана папка", "Folder created"), tr("создание папки", "creating a folder")], std::slice::from_ref(to)),
@@ -963,7 +973,7 @@ impl App {
         let pane = self.active;
         let tab = self.panes[pane].tab_mut();
         let [entry] = tab.selection()[..] else {
-            return self.fail(tr("Чтобы переименовать, выделите что-нибудь одно", "Select a single item to rename it").into());
+            return self.begin_names();
         };
         self.rename = Some(Rename {
             pane,
@@ -977,6 +987,34 @@ impl App {
         tab.reveal = true;
     }
 
+    /// Выделено несколько: новые имена задаются правилом.
+    fn begin_names(&mut self) {
+        let tab = self.panes[self.active].tab();
+        let items: Vec<names::Item> = tab.selection().iter().map(|e| (e.name.clone(), e.is_dir)).collect();
+        if items.is_empty() {
+            return self.fail(tr("Выделите, что переименовать", "Select what to rename").into());
+        }
+        if tab.disk.is_some() {
+            return self.fail(tr("Из результатов поиска можно переименовывать только по одному", "Search results can only be renamed one by one").into());
+        }
+        let present = tab.listing.entries.iter().map(|e| e.text.to_string());
+        self.names = Some(Names::new(tab.path.clone(), items, present));
+    }
+
+    fn names_ui(&mut self, ctx: &egui::Context) {
+        let Some(answer) = self.names.as_mut().and_then(|names| names.ui(ctx)) else { return };
+        self.names = None;
+        if let names::Answer::Rename(list) = answer {
+            self.actions.push(Action::Work(Work::Names(list), true));
+        }
+        ctx.request_repaint();
+    }
+
+    /// Открыто окошко, которому принадлежат все щелчки и клавиши.
+    fn is_asking(&self) -> bool {
+        self.confirm.is_some() || self.names.is_some()
+    }
+
     /// Новая папка появилась в списке: предлагает дать ей имя.
     fn name_new(&mut self) {
         let Some((n, id, name)) = &self.naming else { return };
@@ -984,7 +1022,7 @@ impl App {
         if tab.listing.is_reading() && tab.id == *id {
             return;
         }
-        let here = tab.id == *id && self.active == *n && !self.typing && self.confirm.is_none();
+        let here = tab.id == *id && self.active == *n && !self.typing && !self.is_asking();
         let ready = here && tab.selected().is_some_and(|entry| entry.name == *name);
         self.naming = None;
         if ready {
@@ -1132,6 +1170,16 @@ impl App {
             // Больше ни одна клавиша до списка не доходит.
             let ours = |e: &Event| matches!(e, Event::Key { .. } | Event::Text(_) | Event::Copy | Event::Cut | Event::Paste(_));
             ctx.input_mut(|i| i.events.retain(|e| !ours(e)));
+            return;
+        }
+        if let Some(names) = &self.names {
+            // Остальное достаётся полям ввода.
+            if pressed(none, Key::Enter)
+                && let Ok(list) = names.ready()
+            {
+                self.names = None;
+                self.actions.push(Action::Work(Work::Names(list), true));
+            }
             return;
         }
         if self.rename.is_some() {
@@ -1725,7 +1773,7 @@ impl App {
         if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p)))
             && !egui::Popup::is_any_open(ui.ctx())
             && self.preview.is_none()
-            && self.confirm.is_none()
+            && !self.is_asking()
         {
             self.active = n;
         }
@@ -1809,6 +1857,7 @@ impl App {
         let mut chosen = None;
         for (sort, title, range, right) in [
             (SortBy::Name, tr("Имя", "Name"), Some((columns.name.0 - 24.0, columns.name.1)), false),
+            (SortBy::Kind, tr("Тип", "Type"), columns.kind, false),
             (SortBy::Size, tr("Размер", "Size"), Some(columns.size), true),
             (SortBy::Modified, tr("Изменён", "Modified"), columns.date, true),
         ] {
@@ -1873,6 +1922,7 @@ impl App {
             self.actions.push(Action::System(On::Inside));
         } else {
             let here = self.panes[n].tab().disk.is_none();
+            let mut sorted = None;
             empty.context_menu(|ui| {
                 if ui.button(tr("Новая папка", "New folder")).clicked() {
                     self.actions.push(Action::NewFolder);
@@ -1880,6 +1930,19 @@ impl App {
                 if ui.button(tr("Вставить", "Paste")).clicked() {
                     self.actions.push(Action::Paste);
                 }
+                ui.menu_button(tr("Сортировать", "Sort by"), |ui| {
+                    for (sort, title) in [
+                        (SortBy::Name, tr("По имени", "Name")),
+                        (SortBy::Kind, tr("По типу", "Type")),
+                        (SortBy::Size, tr("По размеру", "Size")),
+                        (SortBy::Modified, tr("По дате", "Date modified")),
+                    ] {
+                        if ui.radio(self.panes[n].view.sort == sort, title).clicked() {
+                            sorted = Some(sort);
+                            ui.close();
+                        }
+                    }
+                });
                 if here {
                     let path = &self.panes[n].tab().path;
                     star_menu(ui, &mut self.actions, path, self.favorites.contains(path));
@@ -1887,6 +1950,9 @@ impl App {
                     system_menu(ui, &mut self.actions, On::Inside);
                 }
             });
+            if let Some(sort) = sorted {
+                self.panes[n].sort_by(sort);
+            }
         }
         if offer {
             let title = say!("Искать на всём диске ({})", "Search the whole drive ({})", disk_name(&self.disk_of(&self.panes[n].tab().path)));
@@ -1960,7 +2026,7 @@ impl App {
         let Some(over) = &self.over else { return };
         let at = Pos2::new(over.at.0 as f32, over.at.1 as f32) / ui.ctx().pixels_per_point();
         let seen = rect.intersect(ui.clip_rect());
-        if seen.contains(at) && self.preview.is_none() && self.confirm.is_none() {
+        if seen.contains(at) && self.preview.is_none() && !self.is_asking() {
             let rect = rect.shrink(1.0);
             self.landing = Some(Landing { path: path.to_owned(), pane, rect });
         }
@@ -2214,7 +2280,6 @@ impl App {
     fn bar(&mut self, ui: &mut Ui) {
         let any = self.panes[self.active].tab().selected().is_some()
             || !self.panes[self.active].tab().marks.is_empty();
-        let one = self.panes[self.active].tab().marks.len() <= 1;
         let side = if self.active == 0 { tr("вправо", "right") } else { tr("влево", "left") };
         // В узком окне остаются одни значки, подписи — в подсказках.
         let short = ui.available_width() < 700.0;
@@ -2238,7 +2303,7 @@ impl App {
                 button(true, glyph::PASTE, tr("Вставить", "Paste"), "Ctrl+V", Action::Paste);
             }
             button(true, glyph::NEW, tr("Новая папка", "New folder"), "Ctrl+Shift+N", Action::NewFolder);
-            button(any && one, glyph::RENAME, tr("Переименовать", "Rename"), "F2", Action::Rename);
+            button(any, glyph::RENAME, tr("Переименовать", "Rename"), "F2", Action::Rename);
             button(any, glyph::BIN, tr("В корзину", "Recycle"), "Delete", Action::Recycle);
             let hint = self.history.last().map_or(String::new(), |(what, _)| format!("Ctrl+Z: {what}"));
             button(!self.history.is_empty(), glyph::UNDO, tr("Отменить", "Undo"), &hint, Action::Undo);
@@ -2350,6 +2415,9 @@ fn row_look(
         let font = FontId::proportional(12.5);
         ui.painter().text(Pos2::new(x, y), Align2::RIGHT_CENTER, text, font, weak);
     };
+    if let Some((left, end)) = columns.kind {
+        text(ui, Pos2::new(left, y), end, &entry.extension().to_uppercase(), 12.5, weak);
+    }
     right(columns.size.1, size_text(entry));
     // Доля от самого большого в списке: сразу видно, что занимает место.
     let whole = columns.size.1 - columns.size.0;
@@ -2428,6 +2496,8 @@ impl Grid {
 
 struct Columns {
     name: (f32, f32),
+    /// Расширение: видно и по имени, поэтому только в широкой панели.
+    kind: Option<(f32, f32)>,
     size: (f32, f32),
     /// В узкой панели даты нет: имя важнее.
     date: Option<(f32, f32)>,
@@ -2438,7 +2508,9 @@ impl Columns {
         let right = rect.right() - 14.0;
         let date = (rect.width() >= 360.0).then_some((right - 104.0, right));
         let right = if date.is_some() { right - 112.0 } else { right };
-        Self { name: (rect.left() + 38.0, right - 84.0), size: (right - 74.0, right), date }
+        let kind = (rect.width() >= 560.0).then_some((right - 148.0, right - 90.0));
+        let end = kind.map_or(right - 84.0, |(left, _)| left - 8.0);
+        Self { name: (rect.left() + 38.0, end), kind, size: (right - 74.0, right), date }
     }
 }
 
@@ -2713,7 +2785,7 @@ fn common_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path, edit: Option
         if ui.button(tr("Копировать", "Copy")).clicked() {
             actions.push(Action::Clip { cut: false });
         }
-        if one && ui.button(tr("Переименовать", "Rename")).clicked() {
+        if ui.button(if one { tr("Переименовать", "Rename") } else { tr("Переименовать…", "Rename…") }).clicked() {
             actions.push(Action::Rename);
         }
         if ui.button(tr("В корзину", "Recycle")).clicked() {

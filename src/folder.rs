@@ -102,6 +102,8 @@ impl Entry {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SortBy {
     Name,
+    /// По расширению.
+    Kind,
     Size,
     Modified,
 }
@@ -259,6 +261,7 @@ impl Listing {
             let by_name = || a.key.cmp(&b.key).then_with(|| a.name.cmp(&b.name));
             let order = match view.sort {
                 SortBy::Name => by_name(),
+                SortBy::Kind => a.extension().cmp(b.extension()).then_with(by_name),
                 // Пока размеры папок не посчитаны, они остаются по именам.
                 SortBy::Size if a.is_dir && b.is_dir && a.size == b.size => return by_name(),
                 SortBy::Size => a.size.cmp(&b.size).then_with(by_name),

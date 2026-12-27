@@ -36,8 +36,8 @@ impl Default for Prefs {
     }
 }
 
-const SORTS: [(SortBy, &str); 3] =
-    [(SortBy::Name, "name"), (SortBy::Size, "size"), (SortBy::Modified, "modified")];
+const SORTS: [(SortBy, &str); 4] =
+    [(SortBy::Name, "name"), (SortBy::Kind, "kind"), (SortBy::Size, "size"), (SortBy::Modified, "modified")];
 
 pub fn path() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("filerman").join("settings.txt"))

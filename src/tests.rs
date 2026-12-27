@@ -574,6 +574,56 @@ fn renames_in_place() {
 }
 
 #[test]
+fn renames_many_by_a_rule() {
+    let (_folder, left, right) = sample("rename-many");
+    let mut h = Harness::new(&left, &right);
+    h.click("Отчёт 2.txt");
+    h.click_with(h.position("отчёт 10.txt"), PointerButton::Primary, 1, Modifiers::CTRL);
+    h.key(Key::F2, Modifiers::NONE);
+    assert!(h.shows("Переименовать: 2 объекта") && h.shows("Имена пока прежние"), "{:?}", h.texts);
+    // Поле уже с курсором: набранное добавляется к звёздочке.
+    h.key(Key::A, Modifiers::COMMAND);
+    h.write("Итог #");
+    assert!(h.shows("Итог 1.txt") && h.shows("Итог 2.txt"), "{:?}", h.texts);
+    // Клавиши списка в это время не работают.
+    h.key(Key::Delete, Modifiers::NONE);
+    assert!(left.join("Отчёт 2.txt").exists());
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.shows("Переименовано: 2 объекта"), "{:?}", h.texts);
+    assert_eq!(std::fs::metadata(left.join("Итог 1.txt")).unwrap().len(), 10);
+    assert_eq!(h.chosen(0), ["Итог 1.txt", "Итог 2.txt"]);
+    h.key(Key::Z, Modifiers::CTRL);
+    assert!(left.join("отчёт 10.txt").exists() && left.join("Отчёт 2.txt").exists(), "{:?}", h.names(0));
+
+    // Занятое имя видно заранее, и кнопка не действует.
+    h.click("Отчёт 2.txt");
+    h.click_with(h.position("кот.jpg"), PointerButton::Primary, 1, Modifiers::CTRL);
+    h.key(Key::F2, Modifiers::NONE);
+    h.key(Key::A, Modifiers::COMMAND);
+    h.write("отчёт 10");
+    assert!(h.shows("Так назвать нельзя: 1") && h.shows("отчёт 10.txt — имя уже занято"), "{:?}", h.texts);
+    h.key(Key::Enter, Modifiers::NONE);
+    h.click("Отмена");
+    assert!(left.join("кот.jpg").exists() && !h.shows("Новое имя"));
+}
+
+#[test]
+fn sorts_by_type() {
+    let (_folder, left, right) = sample("type");
+    let mut h = Harness::new(&left, &right);
+    // В двух панелях столбец не помещается, но порядок можно выбрать в меню.
+    assert!(!h.shows("Тип"));
+    h.click_at(Pos2::new(400.0, 500.0), PointerButton::Secondary, 1);
+    h.click_at(h.position("Сортировать"), PointerButton::Primary, 1);
+    h.click("По типу");
+    assert_eq!(h.names(0), ["Альбом", "Музыка сборник", "кот.jpg", "Отчёт 2.txt", "отчёт 10.txt"]);
+    h.click_at(TWO_PANES, PointerButton::Primary, 1);
+    assert!(h.shows("Тип") && h.shows("JPG") && h.shows("TXT"));
+    h.click("Тип");
+    assert_eq!(h.names(0)[2..], ["отчёт 10.txt", "Отчёт 2.txt", "кот.jpg"]);
+}
+
+#[test]
 fn deletes_to_bin_and_restores() {
     let (_folder, left, right) = sample("bin-ui");
     let mut h = Harness::new(&left, &right);
