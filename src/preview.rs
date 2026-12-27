@@ -3,7 +3,9 @@
 use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -172,6 +174,19 @@ impl Screen {
     }
 }
 
+/// Потоки, которые читают файлы для просмотра.
+static READERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Ждёт потоки просмотра, но недолго. Документ PDF и всё, чем он рисуется, должны
+/// освободиться раньше, чем закроется программа.
+pub fn finish() {
+    let readers = READERS.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default();
+    let begin = Instant::now();
+    while readers.iter().any(|reader| !reader.is_finished()) && begin.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 pub struct Preview {
     ctx: egui::Context,
     requests: Sender<Request>,
@@ -200,7 +215,7 @@ impl Preview {
         let own = ctx.clone();
         let (requests, inbox) = channel::<Request>();
         let (outbox, answers) = channel();
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             // SAFETY: COM включается и выключается в этом же потоке, фабрика освобождается раньше.
             unsafe {
                 let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -224,6 +239,10 @@ impl Preview {
                 }
             }
         });
+        if let Ok(mut readers) = READERS.lock() {
+            readers.retain(|reader| !reader.is_finished());
+            readers.push(reader);
+        }
         Self {
             ctx: own,
             requests,
@@ -707,13 +726,13 @@ fn open(factory: Option<&IWICImagingFactory>, mut file: File, request: &Request,
     (file.path, content)
 }
 
-fn document(factory: &IWICImagingFactory, file: &File, request: &Request, kept: &mut Kept) -> windows::core::Result<Content> {
+fn document(file: &File, request: &Request, kept: &mut Kept) -> windows::core::Result<Content> {
     if kept.pdf.as_ref().is_none_or(|(known, _)| known != file) {
         kept.pdf = Some((file.clone(), Pdf::open(&file.path)?));
     }
     let Some((_, pdf)) = &kept.pdf else { return Err(windows::core::Error::empty()) };
     let at = request.page.min(pdf.count.saturating_sub(1));
-    Ok(Content::Page { image: pdf.page(factory, at, request.limit)?, at, count: pdf.count })
+    Ok(Content::Page { image: pdf.page(at, request.limit)?, at, count: pdf.count })
 }
 
 fn read(factory: Option<&IWICImagingFactory>, file: &File, request: &Request, kept: &mut Kept) -> Content {
@@ -738,8 +757,8 @@ fn read(factory: Option<&IWICImagingFactory>, file: &File, request: &Request, ke
     if extension != "pdf" {
         // Иначе прошлый документ оставался бы занятым, пока открыт просмотр.
         kept.pdf = None;
-    } else if let Some(factory) = factory {
-        return document(factory, file, request, kept).unwrap_or_else(|error| Content::Nothing(pdf::explain(&error)));
+    } else {
+        return document(file, request, kept).unwrap_or_else(|error| Content::Nothing(pdf::explain(&error)));
     }
     if extension == "gif"
         && let Some(factory) = factory

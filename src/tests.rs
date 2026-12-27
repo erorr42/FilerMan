@@ -95,6 +95,11 @@ impl Harness {
         self.quiet(vec![]);
     }
 
+    fn close_preview(&mut self) {
+        self.app.preview = None;
+        crate::preview::finish();
+    }
+
     fn wait(&mut self, what: &str, ready: impl Fn(&Self) -> bool) {
         for _ in 0..600 {
             self.quiet(vec![]);
@@ -1040,6 +1045,7 @@ fn space_shows_pdf_pages() {
     h.key(Key::ArrowRight, Modifiers::NONE);
     assert_eq!(h.selected(0), Some("битый.pdf"));
     assert!(page(&h, "PDF повреждён, или Windows не может его открыть"), "{:?}", h.texts);
+    h.close_preview();
 }
 
 #[test]
@@ -1105,6 +1111,9 @@ fn walks_inside_an_archive() {
     h.click("Переместить вправо");
     assert!(h.shows("Внутри архива ничего менять нельзя. Скопируйте файлы в обычную папку"));
     assert!(left.join("кот.jpg").exists() && std::fs::read(&zip).unwrap() == before);
+    // Программа закрывается: временных файлов не остаётся, даже тех, что только для чтения.
+    crate::archive::clean();
+    assert!(!opened.exists() && !paths[0].exists());
     let steps = std::mem::take(&mut h.app.binned);
     crate::ops::tests::clean_bin(&crate::ops::Outcome { steps, ..Default::default() });
 }

@@ -396,10 +396,16 @@ impl App {
         }
         let (path, select) = resolve(text, &here);
         let pane = self.pane();
-        if pane.tab().path != path {
+        let same = pane.tab().path == path;
+        if !same {
             pane.open_tab(path);
         }
         pane.tab_mut().select_later(select.into_iter().collect());
+        if same {
+            // Эта папка уже могла прочитаться, и сам список больше не обновится.
+            let view = pane.view;
+            pane.tab_mut().arrange(view);
+        }
     }
 
     fn pane(&mut self) -> &mut Pane {

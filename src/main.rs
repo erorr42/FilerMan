@@ -105,6 +105,9 @@ fn work() -> Result<(), Box<dyn std::error::Error>> {
     save(closed.size);
     // Окна из меню Windows связаны с окном программы, поэтому оно исчезает последним.
     menu::wait_for_windows();
+    // Открытый просмотр закрывается вместе с окном.
+    app.borrow_mut().preview = None;
+    preview::finish();
     archive::clean();
     drop(closed);
     Ok(())
