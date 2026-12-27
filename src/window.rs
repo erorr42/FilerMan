@@ -667,6 +667,32 @@ mod tests {
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
     };
 
+    #[test]
+    fn shutdown_waits_for_files() {
+        let busy = Arc::new(Busy::default());
+        let saved = Rc::new(Cell::new(None));
+        let own = Rc::clone(&saved);
+        let on_end = Rc::new(move |size| own.set(Some(size)));
+        SESSION.set(Some(Session { on_end, size: [900.0, 600.0], busy: Arc::clone(&busy), held: false }));
+        // Настоящего окна здесь нет, и причину Windows никому не покажет.
+        let window = std::ptr::null_mut();
+        assert!(may_end(window) && !busy.is_closing());
+        busy.begin();
+        assert!(!may_end(window) && busy.is_closing());
+        // Пользователь передумал выключать: программа остаётся открытой.
+        session_ends(window, false);
+        assert!(!busy.is_closing() && saved.get().is_none());
+        // А если он сам просил её закрыться, отмена выключения этого не меняет.
+        busy.close();
+        assert!(!may_end(window));
+        session_ends(window, false);
+        assert!(busy.is_closing());
+        busy.end();
+        assert!(busy.may_close() && may_end(window));
+        session_ends(window, true);
+        assert_eq!(saved.get(), Some([900.0, 600.0]));
+    }
+
     /// Вывод по частям даёт ту же картинку, что и целиком. Рисуем в память, без окна.
     #[test]
     fn part_lands_in_its_place() {
