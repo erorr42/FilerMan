@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::folder::{SortBy, View};
+use crate::lang::windows_is_english;
 
 pub const MIN_SIZE: [f64; 2] = [720.0, 420.0];
 const MAX_TABS: usize = 50;
@@ -21,6 +22,7 @@ pub struct Prefs {
     pub active: usize,
     /// Громкость просмотра, от 0 до 1.
     pub volume: f32,
+    pub english: bool,
     pub panes: [PanePrefs; 2],
 }
 
@@ -28,7 +30,7 @@ impl Default for Prefs {
     fn default() -> Self {
         let view = View { sort: SortBy::Name, descending: false, hidden: false, tiles: false };
         let pane = PanePrefs { view, tabs: Vec::new(), current: 0 };
-        Self { size: [1180.0, 720.0], two: true, active: 0, volume: 0.5, panes: [pane.clone(), pane] }
+        Self { size: [1180.0, 720.0], two: true, active: 0, volume: 0.5, english: windows_is_english(), panes: [pane.clone(), pane] }
     }
 }
 
@@ -72,6 +74,11 @@ fn parse(text: &str) -> Prefs {
                 let volume = value.parse().ok().filter(|v| (0.0..=1.0).contains(v));
                 prefs.volume = volume.unwrap_or(prefs.volume);
             }
+            "language" => match value {
+                "ru" => prefs.english = false,
+                "en" => prefs.english = true,
+                _ => {}
+            },
             "active" => prefs.active = value.parse().ok().filter(|&n| n < 2).unwrap_or(0),
             _ => {
                 let Some((name, pane)) = key.split_once('.') else { continue };
@@ -106,8 +113,9 @@ fn parse(text: &str) -> Prefs {
 fn to_text(prefs: &Prefs) -> String {
     use std::fmt::Write;
     let mut text = format!(
-        "width={:.0}\nheight={:.0}\ntwo={}\nactive={}\nvolume={:.2}\n",
-        prefs.size[0], prefs.size[1], prefs.two, prefs.active, prefs.volume
+        "width={:.0}\nheight={:.0}\ntwo={}\nactive={}\nvolume={:.2}\nlanguage={}\n",
+        prefs.size[0], prefs.size[1], prefs.two, prefs.active, prefs.volume,
+        if prefs.english { "en" } else { "ru" }
     );
     for (n, pane) in prefs.panes.iter().enumerate() {
         let sort = SORTS.iter().find(|(s, _)| *s == pane.view.sort).map_or("", |(_, name)| name);
@@ -137,7 +145,7 @@ mod tests {
             let view = View { sort, descending: true, hidden: true, tiles: true };
             let pane = PanePrefs { view, tabs: vec!["C:\\".into(), "D:\\а = б".into()], current: 1 };
             let panes = [pane, Prefs::default().panes[1].clone()];
-            let prefs = Prefs { size: [1000.0, 700.0], two: false, active: 1, volume: 0.25, panes };
+            let prefs = Prefs { size: [1000.0, 700.0], two: false, active: 1, volume: 0.25, english: true, panes };
             save(&file, &prefs).unwrap();
             assert_eq!(load(&file), prefs);
         }

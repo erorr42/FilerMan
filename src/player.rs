@@ -39,8 +39,16 @@ use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 use windows::core::{BSTR, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, Result, w};
 use windows_core::implement;
 
-const NO_CODEC: &str = "Не получается воспроизвести: файл повреждён, или в Windows нет нужного кодека";
-const NO_MEDIA: &str = "В этой Windows нет средств для видео и музыки. Их добавляет Media Feature Pack";
+use crate::lang::Text;
+
+const NO_CODEC: Text = Text(
+    "Не получается воспроизвести: файл повреждён, или в Windows нет нужного кодека",
+    "Cannot play this: the file is damaged, or Windows does not have the codec",
+);
+const NO_MEDIA: Text = Text(
+    "В этой Windows нет средств для видео и музыки. Их добавляет Media Feature Pack",
+    "This Windows has no support for video and music. The Media Feature Pack adds it",
+);
 /// Меньше этого маленькое видео растягивается, больше — было бы мутно.
 const STRETCH: f64 = 2.0;
 
@@ -50,7 +58,7 @@ pub struct State {
     load: u64,
     /// Известны длина и размер кадра.
     pub ready: bool,
-    pub failed: Option<&'static str>,
+    pub failed: Option<Text>,
     pub playing: bool,
     pub ended: bool,
     pub time: f64,
@@ -534,7 +542,7 @@ unsafe fn work(ctx: &egui::Context, inbox: &Receiver<Order>, events: Sender<Orde
     }
 }
 
-fn fail(ctx: &egui::Context, shared: &Shared, load: u64, why: &'static str) {
+fn fail(ctx: &egui::Context, shared: &Shared, load: u64, why: Text) {
     let mut state = shared.state.lock().unwrap();
     if state.load == load {
         state.failed = Some(why);

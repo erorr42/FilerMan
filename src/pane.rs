@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::folder::{Entry, Listing, SortBy, View, long};
+use crate::lang::{say, tr};
 use crate::prefs::PanePrefs;
 use crate::search::Renew;
 
@@ -74,8 +75,8 @@ impl Tab {
 
     pub fn title(&self) -> String {
         match (&self.disk, self.filter.trim()) {
-            (Some(_), "") => "Поиск".into(),
-            (Some(_), filter) => format!("Поиск: {filter}"),
+            (Some(_), "") => tr("Поиск", "Search").into(),
+            (Some(_), filter) => say!("Поиск: {filter}", "Search: {filter}"),
             _ => name_of(&self.path),
         }
     }

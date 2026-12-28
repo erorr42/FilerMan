@@ -27,6 +27,7 @@ use windows::Win32::UI::Shell::{
 use windows_core::{HRESULT, HSTRING, PCWSTR, Ref, implement};
 
 use crate::folder::long;
+use crate::lang::{say, tr};
 
 /// Пользователь сам прервал операцию.
 const CANCELLED: [HRESULT; 3] = [HRESULT(0x8007_04C7_u32 as i32), HRESULT(0x8027_0000_u32 as i32),
@@ -188,7 +189,7 @@ fn requests(work: Work) -> Vec<Request> {
 
 /// «Новая папка», а если такая уже есть — с номером, как в Проводнике.
 fn free_name(folder: &Path) -> OsString {
-    let names = std::iter::once("Новая папка".to_owned()).chain((2..).map(|n| format!("Новая папка ({n})")));
+    let names = std::iter::once(tr("Новая папка", "New folder").to_owned()).chain((2..).map(|n| say!("Новая папка ({n})", "New folder ({n})")));
     names.map(OsString::from).find(|name| !exists(&folder.join(name))).unwrap_or_default()
 }
 
@@ -230,7 +231,7 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
             let sink: IFileOperationProgressSink = Sink { log: Rc::clone(&log), erase }.into();
             for request in requests {
                 if let Some(name) = occupied(&request) {
-                    outcome.error = Some(format!("Имя «{name}» здесь уже занято"));
+                    outcome.error = Some(say!("Имя «{name}» здесь уже занято", "The name “{name}” is already taken here"));
                     outcome.left.extend(request.undo);
                     continue;
                 }
@@ -283,7 +284,7 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
         }
     }
     if log.no_bin {
-        outcome.error = Some("Здесь нет корзины, поэтому ничего не удалено насовсем".into());
+        outcome.error = Some(tr("Здесь нет корзины, поэтому ничего не удалено насовсем", "There is no Recycle Bin here, so nothing was deleted permanently").into());
     } else if let Err(error) = result
         && !CANCELLED.contains(&error.code())
     {
@@ -514,13 +515,13 @@ fn forget_in_bin(path: &Path) {
 
 fn explain(error: &windows_core::Error) -> String {
     match error.code().0 as u32 {
-        0x8007_0002 | 0x8007_0003 => "не найдено, возможно, уже удалено или перенесено".into(),
-        0x8007_0005 | 0x8027_0021 | 0x8027_0022 | 0x8027_003F => "нет доступа".into(),
-        0x8007_0020 | 0x8027_0027 | 0x8027_0028 => "файл занят другой программой".into(),
-        0x8027_0009 | 0x8027_000A => "папку нельзя поместить в неё саму".into(),
-        0x8007_0070 | 0x8027_0032 | 0x8027_0033 => "на диске не хватает места".into(),
+        0x8007_0002 | 0x8007_0003 => tr("не найдено, возможно, уже удалено или перенесено", "not found, it may have been deleted or moved already").into(),
+        0x8007_0005 | 0x8027_0021 | 0x8027_0022 | 0x8027_003F => tr("нет доступа", "access denied").into(),
+        0x8007_0020 | 0x8027_0027 | 0x8027_0028 => tr("файл занят другой программой", "the file is in use by another program").into(),
+        0x8027_0009 | 0x8027_000A => tr("папку нельзя поместить в неё саму", "a folder cannot be put inside itself").into(),
+        0x8007_0070 | 0x8027_0032 | 0x8027_0033 => tr("на диске не хватает места", "there is not enough space on the drive").into(),
         code => match error.message().trim() {
-            "" => format!("ошибка 0x{code:08X}"),
+            "" => say!("ошибка 0x{code:08X}", "error 0x{code:08X}"),
             text => text.to_owned(),
         },
     }
@@ -531,10 +532,10 @@ pub fn check_name(text: &str) -> Result<OsString, String> {
     // Точки и пробелы в конце Windows всё равно отбросит.
     let name = text.trim_start().trim_end_matches([' ', '.']);
     if name.is_empty() {
-        return Err("Имя не может быть пустым".into());
+        return Err(tr("Имя не может быть пустым", "The name cannot be empty").into());
     }
     if name.contains(|c: char| "\\/:*?\"<>|".contains(c) || c.is_control()) {
-        return Err("В имени нельзя использовать \\ / : * ? \" < > |".into());
+        return Err(tr("В имени нельзя использовать \\ / : * ? \" < > |", "A name cannot contain \\ / : * ? \" < > |").into());
     }
     Ok(OsStr::new(name).to_owned())
 }

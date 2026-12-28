@@ -22,6 +22,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+use crate::lang::{say, tr};
+
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 /// Что сделать при вставке: так Проводник отличает «Вырезать» от «Копировать».
@@ -49,8 +51,8 @@ pub fn show_in_folder(path: &Path) -> Result<(), String> {
     };
     match code {
         Some(code) if code >= 0 => Ok(()),
-        Some(code) => Err(format!("Проводник не открыл папку (0x{code:08X})")),
-        None => Err("Файл не найден".into()),
+        Some(code) => Err(say!("Проводник не открыл папку (0x{code:08X})", "Explorer did not open the folder (0x{code:08X})")),
+        None => Err(tr("Файл не найден", "File not found").into()),
     }
 }
 

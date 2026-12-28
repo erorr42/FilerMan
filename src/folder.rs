@@ -19,6 +19,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetLongPathNameW,
 };
 
+use crate::lang::tr;
 use crate::search::{self, Index};
 
 /// Сколько окно ждёт папку, прежде чем показать пустой список: обычная папка успевает
@@ -306,10 +307,10 @@ fn read(ctx: &egui::Context, path: &Path, out: &Sender<Update>, stop: &AtomicBoo
 
 pub fn describe(error: &std::io::Error) -> String {
     match error.raw_os_error() {
-        Some(2 | 3 | 267) => "Папка не найдена".into(),
-        Some(5) => "Нет доступа к этой папке".into(),
-        Some(21) => "Диск не готов: вставьте его или подключите заново".into(),
-        Some(53 | 64 | 67 | 1231) => "Сетевая папка недоступна".into(),
+        Some(2 | 3 | 267) => tr("Папка не найдена", "Folder not found").into(),
+        Some(5) => tr("Нет доступа к этой папке", "No access to this folder").into(),
+        Some(21) => tr("Диск не готов: вставьте его или подключите заново", "The drive is not ready: insert it or connect it again").into(),
+        Some(53 | 64 | 67 | 1231) => tr("Сетевая папка недоступна", "The network folder is unavailable").into(),
         _ => error.to_string(),
     }
 }

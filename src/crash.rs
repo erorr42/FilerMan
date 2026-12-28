@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_SETFOREGROUND, MessageBoxW};
 
+use crate::lang::say;
+
 /// Журнал больше этого начинается заново.
 const LARGEST: u64 = 256 * 1024;
 
@@ -63,8 +65,10 @@ pub fn tell(what: &str) {
 }
 
 fn message(title: &str, what: &str, file: Option<&Path>) -> String {
-    let more = file.map_or_else(String::new, |file| format!("\n\nЗапись об этом: {}", file.display()));
-    format!("{title} закрывается из-за ошибки.\n\n{what}{more}")
+    let more = file.map_or_else(String::new, |file| {
+        say!("\n\nЗапись об этом: {}", "\n\nThis is recorded in: {}", file.display())
+    });
+    say!("{title} закрывается из-за ошибки.\n\n{what}{more}", "{title} is closing because of an error.\n\n{what}{more}")
 }
 
 fn write(file: &Path, what: &str) -> std::io::Result<()> {

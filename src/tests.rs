@@ -203,6 +203,63 @@ fn sample(name: &str) -> (Folder, PathBuf, PathBuf) {
     (folder, left, right)
 }
 
+/// Надписи, в которых остались русские буквы.
+fn russian(h: &Harness) -> Vec<&str> {
+    let is_russian = |text: &&str| text.chars().any(|c| matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё'));
+    h.texts.iter().map(|(text, _)| text.as_str()).filter(is_russian).filter(|text| *text != "Русский").collect()
+}
+
+#[test]
+fn speaks_english() {
+    let folder = Folder::new("english");
+    let (left, right) = (folder.0.join("left"), folder.0.join("right"));
+    std::fs::create_dir_all(left.join("Album")).unwrap();
+    std::fs::create_dir_all(&right).unwrap();
+    folder.file("left/cat.txt", 1536);
+    folder.file("left/dog.png", 0);
+    let mut h = Harness::new(&left, &right);
+    assert!(!russian(&h).is_empty());
+    h.click("English");
+    // Подписи дисков приходят из другого потока, а язык в тестах у каждого потока свой.
+    h.app.pretend_drives(vec![]);
+    h.settle();
+    let check = |h: &Harness, what: &str| assert!(russian(h).is_empty(), "{what}: {:?}", russian(h));
+    assert!(h.shows("1 folder, 2 files, 1.5 KB") && h.shows("The folder is empty"), "{:?}", h.texts);
+    check(&h, "окно");
+
+    h.click("cat.txt");
+    h.key(Key::C, Modifiers::CTRL);
+    check(&h, "буфер");
+    for target in ["cat.txt", "Album"] {
+        h.click_at(h.position(target), PointerButton::Secondary, 1);
+        assert!(h.shows("Properties"), "{:?}", h.texts);
+        check(&h, "меню");
+        h.key(Key::Escape, Modifiers::NONE);
+    }
+    h.click("cat.txt");
+    h.key(Key::Space, Modifiers::NONE);
+    check(&h, "просмотр");
+    h.key(Key::Escape, Modifiers::NONE);
+    h.click("dog.png");
+    h.key(Key::Space, Modifiers::NONE);
+    assert!(h.shows("The file is empty"), "{:?}", h.texts);
+    h.key(Key::Escape, Modifiers::NONE);
+    shift_delete(&mut h);
+    assert!(h.shows("Delete permanently?"), "{:?}", h.texts);
+    check(&h, "вопрос");
+    h.key(Key::Escape, Modifiers::NONE);
+    h.write("zzz");
+    assert!(h.shows("Nothing found"), "{:?}", h.texts);
+    check(&h, "поиск");
+    h.key(Key::Escape, Modifiers::NONE);
+    h.key(Key::Z, Modifiers::CTRL);
+    assert!(h.shows("Nothing to undo"), "{:?}", h.texts);
+
+    assert!(h.app.prefs([1000.0, 700.0]).english);
+    h.click("Русский");
+    assert!(h.shows("Папка пуста") && !h.app.prefs([1000.0, 700.0]).english);
+}
+
 #[test]
 fn walks_through_folders() {
     let (_folder, left, right) = sample("walk");
@@ -962,9 +1019,11 @@ fn shows_folder_sizes() {
 fn picture() {
     let out = std::path::absolute(std::env::var("FILER_SHOT").unwrap()).unwrap();
     let (left, right) = (out.join("Отпуск"), out.join("Проекты"));
+    // Для английского описания: FILER_ENGLISH=1.
+    crate::lang::set_english(std::env::var_os("FILER_ENGLISH").is_some());
     let drive = |letter: &str, free: u64, total: u64| crate::places::Drive {
         root: format!("{letter}:\\").into(),
-        title: format!("Диск {letter}"),
+        title: crate::lang::say!("Диск {letter}", "Drive {letter}"),
         space: Some((free << 30, total << 30)),
     };
     let drives = [drive("C", 212, 476), drive("P", 640, 931)];
