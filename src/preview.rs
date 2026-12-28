@@ -3,7 +3,9 @@
 use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -28,10 +30,12 @@ use windows::Win32::UI::Shell::{
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, w};
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 
+use crate::archive;
+use crate::pdf::{self, Pdf};
 use crate::app::{ACCENT, area, glyph, sign, text, tool};
 use crate::format;
 use crate::gif::{Film, Gif};
-use crate::lang::{Text, tr};
+use crate::lang::{Text, say, tr};
 use crate::player::{Player, State};
 
 /// Больше этого из текстового файла не читаем: просмотр должен открываться сразу.
@@ -98,7 +102,17 @@ enum Content {
     Picture { image: ColorImage, full: [u32; 2], moving: bool },
     Media { music: bool, cover: Option<ColorImage>, title: String, artist: String },
     Text { text: String, cut: bool },
+    /// Страница документа, её номер с нуля и сколько их всего.
+    Page { image: ColorImage, at: usize, count: usize },
     Nothing(Text),
+}
+
+/// Что пригодится для следующего запроса.
+#[derive(Default)]
+struct Kept {
+    /// Файл из архива и куда его достали.
+    taken: Option<(File, PathBuf)>,
+    pdf: Option<(File, Pdf)>,
 }
 
 struct Request {
@@ -106,6 +120,8 @@ struct Request {
     file: File,
     /// Больше этого картинка на экране не будет, в точках экрана.
     limit: [u32; 2],
+    /// Какую страницу документа показать.
+    page: usize,
 }
 
 enum Shown {
@@ -113,6 +129,7 @@ enum Shown {
     /// Кадр или обложка; у музыки без обложки пусто.
     Media { screen: Option<Screen>, music: bool, title: String, artist: String },
     Text { text: String, cut: bool, rows: Vec<(usize, usize)>, columns: usize },
+    Page { screen: Screen, at: usize, count: usize },
     Nothing(Text),
 }
 
@@ -157,10 +174,24 @@ impl Screen {
     }
 }
 
+/// Потоки, которые читают файлы для просмотра.
+static READERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Ждёт потоки просмотра, но недолго. Документ PDF и всё, чем он рисуется, должны
+/// освободиться раньше, чем закроется программа.
+pub fn finish() {
+    let readers = READERS.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default();
+    let begin = Instant::now();
+    while readers.iter().any(|reader| !reader.is_finished()) && begin.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 pub struct Preview {
     ctx: egui::Context,
     requests: Sender<Request>,
-    answers: Receiver<(u64, Content)>,
+    /// Номер запроса, где на самом деле лежит файл, и что показать.
+    answers: Receiver<(u64, PathBuf, Content)>,
     id: u64,
     wanted: Option<(File, [u32; 2])>,
     since: Instant,
@@ -168,6 +199,10 @@ pub struct Preview {
     shown: Option<(u64, PathBuf, Shown)>,
     /// Сдвинуть текст на столько страниц.
     pub pages: f32,
+    /// Страница документа: нужная сейчас и последняя, о которой просили.
+    page: (usize, usize),
+    /// На сколько уже прокрутили колесо до следующей страницы.
+    turned: f32,
     film: Option<Film>,
     /// Появляется с первым видео или музыкой.
     player: Option<Player>,
@@ -180,29 +215,34 @@ impl Preview {
         let own = ctx.clone();
         let (requests, inbox) = channel::<Request>();
         let (outbox, answers) = channel();
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             // SAFETY: COM включается и выключается в этом же потоке, фабрика освобождается раньше.
             unsafe {
                 let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
                 let factory: Option<IWICImagingFactory> =
                     CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
+                let mut kept = Kept::default();
                 while let Ok(mut request) = inbox.recv() {
                     // При быстром листании промежуточные файлы не нужны.
                     while let Ok(newer) = inbox.try_recv() {
                         request = newer;
                     }
-                    let content = read(factory.as_ref(), &request);
-                    if outbox.send((request.id, content)).is_err() {
+                    let (path, content) = open(factory.as_ref(), request.file.clone(), &request, &mut kept);
+                    if outbox.send((request.id, path, content)).is_err() {
                         break;
                     }
                     ctx.request_repaint();
                 }
-                drop(factory);
+                drop((factory, kept));
                 if com {
                     CoUninitialize();
                 }
             }
         });
+        if let Ok(mut readers) = READERS.lock() {
+            readers.retain(|reader| !reader.is_finished());
+            readers.push(reader);
+        }
         Self {
             ctx: own,
             requests,
@@ -212,6 +252,8 @@ impl Preview {
             since: Instant::now(),
             shown: None,
             pages: 0.0,
+            page: (0, 0),
+            turned: 0.0,
             film: None,
             player: None,
             volume,
@@ -264,7 +306,11 @@ impl Preview {
             self.film.iter().for_each(|film| film.resize(limit));
             self.player.iter().for_each(|player| player.resize(limit));
         }
-        if self.wanted.as_ref().is_none_or(|(f, l)| *f != file || *l != limit) {
+        if self.wanted.as_ref().is_none_or(|(f, _)| f.path != file.path) {
+            self.page = (0, 0);
+        }
+        if self.wanted.as_ref().is_none_or(|(f, l)| *f != file || *l != limit) || self.page.0 != self.page.1 {
+            self.page.1 = self.page.0;
             self.film = None;
             self.player.iter().for_each(Player::stop);
             self.id += 1;
@@ -274,30 +320,35 @@ impl Preview {
                 ctx.request_repaint_after(PATIENCE);
             }
             self.wanted = Some((file.clone(), limit));
-            let _ = self.requests.send(Request { id: self.id, file, limit });
+            let _ = self.requests.send(Request { id: self.id, file, limit, page: self.page.0 });
         }
-        for (id, content) in self.answers.try_iter() {
+        for (id, real, content) in self.answers.try_iter() {
             if id != self.id {
                 continue;
             }
             let shown = match content {
                 Content::Picture { image, full, moving } => {
-                    if moving && let Some((file, limit)) = &self.wanted {
-                        self.film = Some(Film::start(ctx.clone(), &file.path, *limit));
+                    if moving && let Some((_, limit)) = &self.wanted {
+                        self.film = Some(Film::start(ctx.clone(), &real, *limit));
                     }
                     Shown::Picture { screen: Screen::new(ctx, &image), full }
                 }
                 Content::Media { music, cover, title, artist } => {
                     let volume = if self.muted { 0.0 } else { self.volume };
                     let player = self.player.get_or_insert_with(|| Player::start(ctx.clone(), volume));
-                    if let Some((file, limit)) = &self.wanted {
+                    if let Some((_, limit)) = &self.wanted {
                         player.resize(*limit);
-                        player.load(&file.path, music);
+                        player.load(&real, music);
                     }
                     let screen = cover.map(|cover| Screen::new(ctx, &cover));
                     Shown::Media { screen, music, title, artist }
                 }
                 Content::Text { text, cut } => Shown::Text { text, cut, rows: vec![], columns: 0 },
+                Content::Page { image, at, count } => {
+                    // Просили страницу после последней — показана последняя.
+                    self.page = (at, at);
+                    Shown::Page { screen: Screen::new(ctx, &image), at, count }
+                }
                 Content::Nothing(why) => Shown::Nothing(why),
             };
             let path = self.wanted.as_ref().map(|(f, _)| f.path.clone()).unwrap_or_default();
@@ -353,6 +404,9 @@ impl Preview {
             let limit = [body.width(), height].map(|side| (side * scale).max(1.0) as u32);
             let same = |path: &Path| path == file.path;
             let current = self.shown.as_ref().is_some_and(|(_, path, _)| same(path));
+            if current {
+                self.turn_page(ui, body);
+            }
             self.follow(ctx, file.clone(), limit);
             let current = current || self.shown.as_ref().is_some_and(|(_, path, _)| same(path));
 
@@ -361,6 +415,11 @@ impl Preview {
                 && current
             {
                 details += &format!(" · {w}×{h}");
+            }
+            if let Some((_, _, Shown::Page { at, count, .. })) = &self.shown
+                && current
+            {
+                details += &say!(" · страница {} из {count}", " · page {} of {count}", at + 1);
             }
             let media = self.media().filter(|_| current);
             if let Some(state) = &media {
@@ -391,6 +450,23 @@ impl Preview {
 }
 
 impl Preview {
+    /// Клавиши и колесо листают страницы документа.
+    fn turn_page(&mut self, ui: &Ui, rect: Rect) {
+        /// Столько точек прокрутки — одна страница.
+        const STEP: f32 = 80.0;
+        let Some((id, _, Shown::Page { at, count, .. })) = &self.shown else { return };
+        let mut by = std::mem::take(&mut self.pages) as isize;
+        if ui.rect_contains_pointer(rect) {
+            self.turned -= ui.input(|i| i.smooth_scroll_delta.y);
+            let whole = (self.turned / STEP).trunc();
+            self.turned -= whole * STEP;
+            by = by.saturating_add(whole as isize);
+        }
+        // Пока страница рисуется, отсчитываем от той, о которой уже просили.
+        let from = if *id == self.id { *at } else { self.page.0 };
+        self.page.0 = from.saturating_add_signed(by).min(count.saturating_sub(1));
+    }
+
     fn media_ui(&mut self, ui: &mut Ui, state: &State, name: &str, scale: f32) {
         let rect = ui.max_rect();
         let (view, bar) = rect.split_top_bottom_at_y(rect.bottom() - BAR);
@@ -543,7 +619,7 @@ fn note(ui: &Ui, rect: Rect, glyph: &str, line: &str) {
 fn show(ui: &mut Ui, rect: Rect, shown: &mut Shown, is_dir: bool, pages: f32, scale: f32) {
     match shown {
         Shown::Nothing(why) => note(ui, rect, if is_dir { glyph::FOLDER } else { glyph::PAGE }, why.get()),
-        Shown::Picture { screen, .. } => {
+        Shown::Picture { screen, .. } | Shown::Page { screen, .. } => {
             screen.paint(ui, rect, scale);
         }
         // Прошлое видео при листании: последний кадр остаётся, пока не откроется новый файл.
@@ -630,8 +706,37 @@ fn extension(path: &Path) -> String {
     path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
-fn read(factory: Option<&IWICImagingFactory>, request: &Request) -> Content {
-    let File { path, bytes, is_dir, in_cloud, .. } = &request.file;
+/// Достаёт файл из архива, если он там, и читает его. Возвращает и то, где он теперь лежит.
+fn open(factory: Option<&IWICImagingFactory>, mut file: File, request: &Request, kept: &mut Kept) -> (PathBuf, Content) {
+    /// Больше этого из архива доставали бы слишком долго.
+    const MOST: u64 = 300 << 20;
+    if !file.is_dir && file.bytes > 0 && archive::is_inside(&file.path) {
+        if file.bytes > MOST {
+            return (file.path, Content::Nothing(Text("Файл в архиве слишком большой. Скопируйте его в обычную папку", "The file in the archive is too large. Copy it to an ordinary folder")));
+        }
+        let ready = kept.taken.as_ref().filter(|(known, _)| *known == file).map(|(_, real)| real.clone());
+        let real = ready.or_else(|| archive::take_out(std::slice::from_ref(&file.path)).ok()?.pop());
+        let Some(real) = real else {
+            return (file.path, Content::Nothing(Text("Не получилось достать файл из архива", "Could not extract the file from the archive")));
+        };
+        kept.taken = Some((file.clone(), real.clone()));
+        file.path = real;
+    }
+    let content = read(factory, &file, request, kept);
+    (file.path, content)
+}
+
+fn document(file: &File, request: &Request, kept: &mut Kept) -> windows::core::Result<Content> {
+    if kept.pdf.as_ref().is_none_or(|(known, _)| known != file) {
+        kept.pdf = Some((file.clone(), Pdf::open(&file.path)?));
+    }
+    let Some((_, pdf)) = &kept.pdf else { return Err(windows::core::Error::empty()) };
+    let at = request.page.min(pdf.count.saturating_sub(1));
+    Ok(Content::Page { image: pdf.page(at, request.limit)?, at, count: pdf.count })
+}
+
+fn read(factory: Option<&IWICImagingFactory>, file: &File, request: &Request, kept: &mut Kept) -> Content {
+    let File { path, bytes, is_dir, in_cloud, .. } = file;
     if *is_dir {
         return Content::Nothing(Text("Папка", "Folder"));
     }
@@ -648,6 +753,12 @@ fn read(factory: Option<&IWICImagingFactory>, request: &Request) -> Content {
         let cover = factory.filter(|_| music).and_then(|factory| cover(factory, path).ok());
         let [title, artist] = if music { names(path) } else { Default::default() };
         return Content::Media { music, cover, title, artist };
+    }
+    if extension != "pdf" {
+        // Иначе прошлый документ оставался бы занятым, пока открыт просмотр.
+        kept.pdf = None;
+    } else {
+        return document(file, request, kept).unwrap_or_else(|error| Content::Nothing(pdf::explain(&error)));
     }
     if extension == "gif"
         && let Some(factory) = factory
@@ -765,7 +876,7 @@ pub fn shrink(
 }
 
 /// Текст в UTF-8, UTF-16 или русской кодировке Windows. `None` — это не текст.
-fn decode(bytes: &[u8]) -> Option<String> {
+pub fn decode(bytes: &[u8]) -> Option<String> {
     let wide = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|pair| unit(*pair)).collect();
         String::from_utf16_lossy(&units)
@@ -932,7 +1043,8 @@ pub mod tests {
         };
         let bytes = path.metadata().map_or(1, |m| m.len());
         let file = File { path: path.to_owned(), bytes, modified: 0, is_dir: false, in_cloud: false };
-        read(Some(&factory), &Request { id: 0, file, limit })
+        let request = Request { id: 0, file: file.clone(), limit, page: 0 };
+        super::open(Some(&factory), file, &request, &mut Kept::default()).1
     }
 
     #[test]

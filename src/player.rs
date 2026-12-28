@@ -177,7 +177,7 @@ struct Library {
     stream: unsafe extern "system" fn(*mut c_void, *mut Option<IMFByteStream>) -> HRESULT,
 }
 
-fn function(library: PCWSTR, name: &CStr) -> Option<unsafe extern "system" fn() -> isize> {
+pub fn function(library: PCWSTR, name: &CStr) -> Option<unsafe extern "system" fn() -> isize> {
     // SAFETY: имена завершены нулём, библиотека ищется только в папке Windows.
     unsafe {
         let library = LoadLibraryExW(library, None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
@@ -220,7 +220,7 @@ struct Gpu {
     target: Option<([u32; 2], ID3D11Texture2D, ID3D11Texture2D)>,
 }
 
-type CreateDevice = unsafe extern "system" fn(
+pub type CreateDevice = unsafe extern "system" fn(
     *mut c_void,
     D3D_DRIVER_TYPE,
     HMODULE,

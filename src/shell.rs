@@ -60,16 +60,24 @@ pub fn show_in_folder(path: &Path) -> Result<(), String> {
 /// Открывает файл так же, как двойной щелчок в Проводнике. Может занять время, поэтому
 /// не для потока окна.
 pub fn open(window: isize, path: &Path) -> Result<(), String> {
-    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
-    let file = wide(path);
     // Программы ищут свои файлы рядом с собой.
-    let folder = wide(path.parent().unwrap_or(path));
+    execute(window, path, path.parent().unwrap_or(path))
+}
+
+/// Открывает страницу в браузере. Тоже не для потока окна.
+pub fn browse(window: isize, address: &str) -> Result<(), String> {
+    execute(window, Path::new(address), Path::new(""))
+}
+
+fn execute(window: isize, file: &Path, folder: &Path) -> Result<(), String> {
+    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
+    let (file, folder) = (wide(file), wide(folder));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC,
         hwnd: window as HWND,
         lpFile: file.as_ptr(),
-        lpDirectory: folder.as_ptr(),
+        lpDirectory: if folder.len() > 1 { folder.as_ptr() } else { null() },
         nShow: SW_SHOWNORMAL,
         ..Default::default()
     };

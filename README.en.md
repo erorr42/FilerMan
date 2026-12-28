@@ -11,13 +11,16 @@ is a single file and needs no installation.
 
 - **Two panes and tabs:** copy and move files from one folder to another without a second window.
 - **Folder sizes:** counted in the background; the bar under a size shows what takes the most space.
-- **Preview with Space:** pictures, animated GIFs, video, music and text open over the list, the arrow keys go through the files.
+- **Preview with Space:** pictures, animated GIFs, video, music, PDF and text open over the list, the arrow keys go through the files.
 - **Thumbnails:** Ctrl+2 shows the folder as tiles with pictures and video frames, Ctrl+1 brings the list back. Each pane has its own view.
+- **Favorites:** the folders you need are always on the left. Add them with a right-click.
+- **ZIP archives:** open like ordinary folders; you can preview and copy the files inside.
+- **Many names at once:** select files and press F2. Add numbers or replace part of the name, and see the result first.
 - **Windows menu:** commands of other programs such as 7-Zip, “Send to” and “Properties”. Opens from the usual menu or directly with Shift and right-click.
 - **Instant updates:** changes in the open folder are visible at once, including new file sizes.
 - **Drag and drop:** between panes, to folders and drives on the left, to other programs and from them. Files are moved within a drive and copied to another one; Ctrl always copies, Shift always moves.
 - **Band selection:** drag with the left button from an empty spot, including the space to the right of a name. Ctrl adds to the selection, and the list scrolls at its edge.
-- **Search:** start typing to search the folder, or press Ctrl+Shift+F to search the whole drive by name. Names are remembered, so further searches are almost instant.
+- **Search:** start typing to search the folder, or press Ctrl+Shift+F to search the whole drive by name. Names are remembered, so further searches are almost instant. Ctrl+G searches for text inside files: plain text, Word, Excel, PowerPoint and LibreOffice.
 - **Undo:** a new folder, copying, moving, renaming and deleting to the Recycle Bin can be undone.
 - **Smoothness:** frames follow the monitor, at 60, 144 Hz and above.
 
@@ -47,19 +50,20 @@ The files and drives in the pictures are made up, and the pictures show the Russ
 | Keys | What they do |
 |---|---|
 | Space | preview the selected file |
+| Page Up, Page Down, wheel | in a PDF preview: another page |
 | P, M | in the preview: pause, mute |
 | Shift+← →, Shift+↑ ↓ | in the preview: skip 5 seconds, volume |
 | Enter, Backspace | open, up one level |
 | Tab | the other pane |
 | Ctrl+T, Ctrl+W, Ctrl+Tab | new tab, close it, next tab |
 | Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste |
-| Ctrl+Shift+N, F2 | new folder, rename |
+| Ctrl+Shift+N, F2 | new folder, rename one file or many at once |
 | Delete, Shift+Delete | to the Recycle Bin, delete permanently |
 | Ctrl+Z | undo |
 | Ctrl+1, Ctrl+2 | list, thumbnails |
 | Alt+Enter, Shift+F10 | properties, Windows menu |
 | Ctrl+L | type a path |
-| Ctrl+F, Ctrl+Shift+F | search the folder, the whole drive |
+| Ctrl+F, Ctrl+Shift+F, Ctrl+G | search the folder, the whole drive, inside files |
 | Alt+← and Alt+→ | back and forward |
 | Ctrl+H | show hidden files |
 | F5 | refresh the list and sizes |
@@ -81,7 +85,7 @@ tested on 64-bit Windows 10 22H2; it has not been run on other systems yet.
 
 ## Good to know
 
-- Nothing is sent to the internet. Settings are stored in `%APPDATA%\filerman\settings.txt`.
+- The program does not go online by itself. Only when you click the version number in the settings (the gear at the top) does it ask GitHub for a newer one. Settings are stored in `%APPDATA%\filerman\settings.txt`.
 - If the program closes because of an error, it says so and leaves the details in `%APPDATA%\filerman\crash.log`. They are not sent anywhere.
 - If you shut the computer down while files are being copied, Windows shows that FilerMan is still working. It closes by itself when it is done.
 - What Windows menu commands do, for example unpacking an archive, cannot be undone by the program.
@@ -89,12 +93,16 @@ tested on 64-bit Windows 10 22H2; it has not been run on other systems yet.
 - On USB sticks, external and network drives changes appear in about a second, and new file sizes after you return to the window or press F5: this way the drive can be removed safely.
 - Replacing a file with another of the same name cannot be undone; the program tells you about it.
 - “5 GB or more” as a folder size means that Windows did not let the program read some of the contents. Folder sizes are not counted on network drives.
-- Search looks at names only, not inside files, and shows no more than 10,000 rows. Hidden files are found if they are shown (Ctrl+H).
+- Folders can be opened here from Explorer: turn on “Open in FilerMan” in the settings. In Windows 11 the item is under “Show more options”. The program itself can also be started with a path: `FilerMan.exe "D:\Photos"`.
+- Archives are never changed. Files with a password or a rare kind of compression cannot be extracted: use “Open in another program” in the menu for them. Other archives such as RAR and 7z only open in their own program.
+- A file opened straight from an archive is a temporary read-only copy. It is deleted when FilerMan closes.
+- Searching by name shows no more than 10,000 rows. Searching inside files reads all of them, so it takes long in a large folder. PDF and files over 32 MB are skipped.
+- Hidden files are found if they are shown (Ctrl+H).
 - The first search on a drive reads all names. On an SSD with a million files it took about 9 seconds, and matches appear at once. The names take up memory while the search is open and for 5 minutes after.
 - If you run the program as administrator, names on NTFS drives are taken straight from the table of the drive. Do not do this without need: everything you do with files will have administrator rights too.
 - The preview does not download files that are only in the cloud.
 - Video and music are played by Windows itself, so the formats depend on the installed codecs. The “N” editions of Windows need the Media Feature Pack.
-- There is no preview of PDF and Word documents yet.
+- PDF pages are drawn by Windows itself. There is no preview of Word documents yet.
 - Which pictures open depends on Windows: HEIC and AVIF may need extensions from Microsoft Store.
 
 ## Building

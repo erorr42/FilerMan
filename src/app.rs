@@ -15,12 +15,15 @@ use egui::{
     ViewportCommand,
 };
 
+use crate::archive;
 use crate::drag::{self, Over};
+use crate::inside;
 use crate::folder::{Entry, Known, SortBy, Watcher};
 use crate::format;
 use crate::icons::{self, IconId, Icons};
 use crate::lang::{Text, is_english, say, set_english, tr};
 use crate::menu::{Answer, Menus, Ours, Target, What};
+use crate::names::{self, Names};
 use crate::ops::{self, Busy, Outcome, Step, Work};
 use crate::pane::{Pane, Tab, name_of};
 use crate::places::{self, Drives, Place};
@@ -29,8 +32,9 @@ use crate::search::{self, Renew, Searcher};
 use crate::preview::{About, Ask, File, Preview, Turn};
 use crate::sizes::Sizes;
 use crate::thumbs::{self, Thumbs};
+use crate::update::Update;
 use crate::watch::Watch;
-use crate::{shell, shortcut, version};
+use crate::{explorer, shell, shortcut, version};
 
 pub const ACCENT: Color32 = Color32::from_rgb(78, 140, 255);
 const ERROR: Color32 = Color32::from_rgb(215, 80, 70);
@@ -56,6 +60,7 @@ pub mod glyph {
     pub const UP: &str = "\u{E74A}";
     pub const SEARCH: &str = "\u{E721}";
     pub const EYE: &str = "\u{E890}";
+    pub const GEAR: &str = "\u{E713}";
     pub const CLEAR: &str = "\u{E711}";
     pub const COPY: &str = "\u{E8C8}";
     pub const MOVE: &str = "\u{E8DE}";
@@ -83,7 +88,7 @@ const HISTORY: usize = 50;
 /// После долгой операции выделение не трогаем: человек уже занят другим.
 /// В тестах предела нет: на занятом компьютере и мелочь может длиться дольше.
 const SELECT_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 600 } else { 3 });
-const OBJECTS: format::Forms = (["объект", "объекта", "объектов"], ["item", "items"]);
+pub const OBJECTS: format::Forms = (["объект", "объекта", "объектов"], ["item", "items"]);
 const FILES: format::Forms = (["файл", "файла", "файлов"], ["file", "files"]);
 const FOLDERS: format::Forms = (["папка", "папки", "папок"], ["folder", "folders"]);
 /// Как часто проверять, не изменились ли открытые папки.
@@ -104,8 +109,10 @@ enum Action {
     ShowInExplorer(PathBuf),
     /// Открыть папку, в которой лежит найденное.
     Reveal(usize, PathBuf),
-    /// Искать набранное на всём диске или снова в папке.
-    WholeDisk(usize, bool),
+    /// Где искать набранное.
+    Seek(usize, Where),
+    /// Открыть в той программе, которая для этого назначена в Windows.
+    Launch(PathBuf),
     /// Второе — выделить ли результат.
     Work(Work, bool),
     ToOther { cut: bool },
@@ -122,7 +129,28 @@ enum Action {
     /// Меню Windows для выделенного, для этого пути или для открытой папки.
     System(On),
     Properties(On),
+    /// Добавить папку в избранное или убрать оттуда.
+    Star(PathBuf),
 }
+
+/// Где идёт поиск.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Where {
+    Folder,
+    /// Внутри файлов этой папки и всех вложенных.
+    Inside,
+    Disk,
+}
+
+/// Что сделать с тем, что достали из архива.
+enum After {
+    Copy(PathBuf),
+    Clip,
+    Open,
+}
+
+/// Чем закончилось: файлы, уже лежащие во временной папке, или ошибка.
+type Unpacked = (After, Result<Vec<PathBuf>, String>);
 
 #[derive(Clone)]
 enum On {
@@ -204,6 +232,10 @@ pub struct App {
     /// Строку сейчас правят, менять её текст нельзя.
     typing: bool,
     places: Vec<Place>,
+    favorites: Vec<PathBuf>,
+    /// Есть ли строка «Открыть в FilerMan» в меню Проводника. `None` — ещё не смотрели.
+    in_explorer: Option<bool>,
+    update: Update,
     drives: Drives,
     letters: u32,
     icons: Icons,
@@ -224,9 +256,12 @@ pub struct App {
     message: Option<Message>,
     pub busy: Arc<Busy>,
     finished: (Sender<Finished>, Receiver<Finished>),
+    unpacked: (Sender<Unpacked>, Receiver<Unpacked>),
     /// Что можно отменить, последнее в конце.
     history: Vec<(String, Vec<Step>)>,
     rename: Option<Rename>,
+    /// Окошко с новыми именами сразу для многих файлов.
+    names: Option<Names>,
     /// Новая папка, которая вот-вот появится в списке: панель, вкладка и имя.
     naming: Option<(usize, u64, OsString)>,
     menus: Menus,
@@ -278,6 +313,9 @@ impl App {
             omni: String::new(),
             typing: false,
             places,
+            favorites: prefs.favorites.clone(),
+            in_explorer: None,
+            update: Update::new(crate::REPO),
             drives: Drives::start(ctx.clone()),
             letters: places::letters(),
             icons: Icons::start(ctx),
@@ -294,8 +332,10 @@ impl App {
             message: None,
             busy: Arc::default(),
             finished: channel(),
+            unpacked: channel(),
             history: Vec::new(),
             rename: None,
+            names: None,
             naming: None,
             menus: Menus::new(),
             focus_at: Pos2::ZERO,
@@ -335,7 +375,37 @@ impl App {
 
     pub fn prefs(&self, size: [f64; 2]) -> Prefs {
         let panes = [self.panes[0].prefs(), self.panes[1].prefs()];
-        Prefs { size, two: self.two, active: self.active, volume: self.volume, english: is_english(), panes }
+        Prefs {
+            size,
+            two: self.two,
+            active: self.active,
+            volume: self.volume,
+            english: is_english(),
+            favorites: self.favorites.clone(),
+            panes,
+        }
+    }
+
+    /// Открывает то, с чем запустили программу: папку в новой вкладке или файл в его папке.
+    pub fn open_asked(&mut self, text: &str) {
+        // Из «"C:\"» получается «C:"»: черта перед кавычкой её отменяет.
+        let text = text.trim().trim_matches('"');
+        let here = std::env::current_dir().unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+        let (path, select) = resolve(text, &here);
+        let pane = self.pane();
+        let same = pane.tab().path == path;
+        if !same {
+            pane.open_tab(path);
+        }
+        pane.tab_mut().select_later(select.into_iter().collect());
+        if same {
+            // Эта папка уже могла прочитаться, и сам список больше не обновится.
+            let view = pane.view;
+            pane.tab_mut().arrange(view);
+        }
     }
 
     fn pane(&mut self) -> &mut Pane {
@@ -357,6 +427,12 @@ impl App {
         }
         while let Ok(finished) = self.finished.1.try_recv() {
             self.finish(&ctx, finished);
+        }
+        while let Ok((after, result)) = self.unpacked.1.try_recv() {
+            self.use_unpacked(&ctx, after, result);
+        }
+        if let Some((ok, text)) = self.update.receive() {
+            self.message = Some(Message { text, is_error: !ok });
         }
         for answer in self.menus.answers() {
             self.obey(&ctx, answer);
@@ -402,6 +478,7 @@ impl App {
         self.landing_ui(&ctx);
         self.preview_ui(&ctx, rest_of(all));
         self.confirm_ui(&ctx, all);
+        self.names_ui(&ctx);
         // Строка исчезла или открыта другая папка: править больше нечего.
         self.rename.take_if(|rename| !rename.drawn && !rename.fresh);
         for action in std::mem::take(&mut self.actions) {
@@ -424,6 +501,16 @@ impl App {
             let hidden = self.panes[n].view.hidden;
             let tab = self.panes[n].tab_mut();
             let Some(disk) = tab.disk.clone() else { continue };
+            if tab.inside {
+                let Some(renew) = tab.seek.take() else { continue };
+                if tab.filter.trim().chars().count() < inside::SHORTEST {
+                    tab.listing.clear();
+                    tab.unselect();
+                } else {
+                    tab.listing.look_inside(ctx, &disk, &tab.filter, hidden, renew == Renew::No);
+                }
+                continue;
+            }
             if tab.filter.trim().is_empty() {
                 if tab.seek.take().is_some() {
                     tab.listing.clear();
@@ -471,7 +558,8 @@ impl App {
         for n in visible {
             let view = self.panes[n].view;
             let tab = self.panes[n].tab_mut();
-            if tab.disk.is_some() {
+            // У архива размеры папок известны сразу.
+            if tab.disk.is_some() || tab.zip {
                 continue;
             }
             let versions = (tab.listing.version, self.sizes.version);
@@ -492,7 +580,7 @@ impl App {
         let visible = self.visible();
         let tabs = visible.iter().map(|&n| self.panes[n].tab());
         let mut open: Vec<_> = tabs
-            .filter(|tab| tab.disk.is_none())
+            .filter(|tab| tab.disk.is_none() && !tab.zip)
             .map(|tab| (tab.path.clone(), tab.listing.entries.len()))
             .collect();
         open.dedup_by(|a, b| a.0 == b.0);
@@ -519,7 +607,8 @@ impl App {
             // Вернулись в окно: у файлов могли измениться размер и дата.
             self.drives.refresh();
             for n in self.visible() {
-                if self.panes[n].tab().listing.entries.len() < SMALL {
+                // Поиск внутри файлов слишком долгий, чтобы повторять его без просьбы.
+                if self.panes[n].tab().listing.entries.len() < SMALL && !self.panes[n].tab().inside {
                     self.panes[n].refresh(ctx);
                 }
             }
@@ -544,12 +633,27 @@ impl App {
 
     fn act(&mut self, ctx: &egui::Context, action: Action) {
         self.message = None;
+        let changes = matches!(
+            action,
+            Action::Rename | Action::Recycle | Action::Erase | Action::NewFolder | Action::Paste
+                | Action::ToOther { cut: true } | Action::Clip { cut: true }
+                | Action::System(On::Selected { .. } | On::Inside) | Action::Properties(On::Selected { .. } | On::Inside)
+        );
+        if changes && self.pane().tab().zip {
+            return self.fail(READ_ONLY.get().into());
+        }
         match action {
             Action::Enter(n, path) => {
                 self.active = n;
                 let tab = self.panes[n].tab();
                 let is_dir = tab.listing.entries.iter().any(|e| e.is_dir && tab.path_of(e) == path);
                 if is_dir {
+                    return self.panes[n].go(ctx, path, None);
+                }
+                if archive::is_inside(&path) {
+                    return self.unpack(ctx, vec![path], After::Open);
+                }
+                if archive::is_zip(&path) && path.is_file() {
                     return self.panes[n].go(ctx, path, None);
                 }
                 // Ярлык на папку открываем здесь же, а не в Проводнике.
@@ -575,14 +679,25 @@ impl App {
                     self.panes[n].go(ctx, folder.to_owned(), path.file_name().map(OsString::from));
                 }
             }
-            Action::WholeDisk(n, on) => {
+            Action::Launch(path) => self.open(ctx, path),
+            Action::Seek(n, place) => {
                 self.active = n;
-                let disk = on.then(|| self.disk_of(&self.panes[n].tab().path));
-                self.panes[n].search_on(disk);
+                let path = self.panes[n].tab().path.clone();
+                if place == Where::Inside && self.panes[n].tab().zip {
+                    return self.fail(tr("Внутри архива искать по содержимому нельзя", "Cannot search inside files of an archive").into());
+                }
+                let root = match place {
+                    Where::Folder => None,
+                    Where::Inside => Some(path),
+                    Where::Disk => Some(self.disk_of(&path)),
+                };
+                self.panes[n].search_on(root, place == Where::Inside);
                 self.omni = self.panes[n].tab().filter.clone();
                 self.focus_omni(ctx, false);
             }
             Action::ShowInExplorer(path) => {
+                // О том, что лежит внутри архива, Проводник по такому пути не узнает.
+                let path = archive::split(&path).map_or(path, |(zip, _)| zip);
                 self.in_background(ctx, move |_| shell::show_in_folder(&path));
             }
             Action::Work(work, select) => self.start(ctx, work, select),
@@ -594,7 +709,7 @@ impl App {
                 let to = to.path.clone();
                 self.transfer(ctx, self.selected_paths(), to, cut);
             }
-            Action::Clip { cut } => self.clip(self.selected_paths(), cut),
+            Action::Clip { cut } => self.clip(ctx, self.selected_paths(), cut),
             Action::Paste if self.pane().tab().disk.is_some() => {
                 self.fail(tr("Здесь результаты поиска. Чтобы вставить, откройте папку", "These are search results. Open a folder to paste").into());
             }
@@ -638,8 +753,16 @@ impl App {
                 self.message = None;
                 // Подписи дисков готовит фоновый поток.
                 self.drives.refresh();
+                #[cfg(not(test))]
+                if explorer::is_on() {
+                    let _ = explorer::set(true);
+                }
                 ctx.request_repaint();
             }
+            Action::Star(path) => match self.favorites.iter().position(|p| *p == path) {
+                Some(at) => _ = self.favorites.remove(at),
+                None => self.favorites.push(path),
+            },
             Action::System(on) => self.system(ctx, on, false),
             Action::Properties(on) => self.system(ctx, on, true),
         }
@@ -690,8 +813,8 @@ impl App {
         };
         match ours {
             Ours::Open => self.actions.extend(paths.into_iter().next().map(Action::Go)),
-            Ours::Cut => self.clip(paths, true),
-            Ours::Copy => self.clip(paths, false),
+            Ours::Cut => self.clip(ctx, paths, true),
+            Ours::Copy => self.clip(ctx, paths, false),
             Ours::Recycle => self.start(ctx, Work::Recycle(paths), true),
             Ours::Paste => {
                 let to = paths.into_iter().next().filter(|path| inside || path.is_dir());
@@ -716,7 +839,46 @@ impl App {
         tab.selection().into_iter().map(|e| tab.path_of(e)).collect()
     }
 
+    /// Достаёт файлы из архива в фоне, а потом делает с ними то, о чём просили.
+    fn unpack(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, after: After) {
+        self.tell(tr("Достаю из архива…", "Extracting from the archive…").into());
+        let (ctx, done, busy) = (ctx.clone(), self.unpacked.0.clone(), Arc::clone(&self.busy));
+        busy.begin();
+        std::thread::spawn(move || {
+            let result = archive::take_out(&paths);
+            if let (After::Open, Ok(files)) = (&after, &result) {
+                // Правки во временной копии пропали бы: пусть программа сразу попросит другое имя.
+                for file in files {
+                    if let Ok(about) = file.metadata() {
+                        let mut rights = about.permissions();
+                        rights.set_readonly(true);
+                        let _ = std::fs::set_permissions(file, rights);
+                    }
+                }
+            }
+            let _ = done.send((after, result));
+            busy.end();
+            ctx.request_repaint();
+        });
+    }
+
+    fn use_unpacked(&mut self, ctx: &egui::Context, after: After, result: Result<Vec<PathBuf>, String>) {
+        self.message = None;
+        match (after, result) {
+            (_, Err(error)) => self.fail(say!("Не получилось достать из архива: {error}", "Could not extract from the archive: {error}")),
+            (After::Copy(to), Ok(paths)) => self.start(ctx, Work::Copy(paths, to), true),
+            (After::Clip, Ok(paths)) => self.clip(ctx, paths, false),
+            (After::Open, Ok(paths)) => paths.into_iter().for_each(|path| self.open(ctx, path)),
+        }
+    }
+
     fn transfer(&mut self, ctx: &egui::Context, mut paths: Vec<PathBuf>, to: PathBuf, cut: bool) {
+        if archive::split(&to).is_some() {
+            return self.fail(READ_ONLY.get().into());
+        }
+        if paths.first().is_some_and(|path| archive::is_inside(path)) {
+            return self.unpack(ctx, paths, After::Copy(to));
+        }
         if cut {
             paths.retain(|path| path.parent() != Some(&to));
             if paths.is_empty() {
@@ -740,10 +902,15 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context, work: Work, select: bool) {
+        let many: Vec<PathBuf>;
         let (words, paths) = match &work {
             Work::Copy(paths, _) => ([tr("Скопировано", "Copied"), tr("копирование", "copying")], &paths[..]),
             Work::Move(paths, _) => ([tr("Перемещено", "Moved"), tr("перемещение", "moving")], &paths[..]),
             Work::Rename(path, _) => ([tr("Переименовано", "Renamed"), tr("переименование", "renaming")], std::slice::from_ref(path)),
+            Work::Names(list) => {
+                many = list.iter().map(|(path, _)| path.clone()).collect();
+                ([tr("Переименовано", "Renamed"), tr("переименование", "renaming")], &many[..])
+            }
             Work::Recycle(paths) => ([tr("В корзине", "In the Recycle Bin"), tr("удаление", "deleting")], &paths[..]),
             Work::Erase(paths) => ([ERASED.get(), ""], &paths[..]),
             Work::NewFolder(to) => ([tr("Создана папка", "Folder created"), tr("создание папки", "creating a folder")], std::slice::from_ref(to)),
@@ -868,9 +1035,13 @@ impl App {
         self.drives.refresh();
     }
 
-    fn clip(&mut self, paths: Vec<PathBuf>, cut: bool) {
+    fn clip(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, cut: bool) {
         if paths.is_empty() {
             return;
+        }
+        if archive::is_inside(&paths[0]) {
+            // Другим программам нужны настоящие файлы.
+            return self.unpack(ctx, paths, After::Clip);
         }
         let what = format::count(paths.len(), OBJECTS);
         if !self.write_clipboard(paths, cut) {
@@ -917,7 +1088,7 @@ impl App {
         let pane = self.active;
         let tab = self.panes[pane].tab_mut();
         let [entry] = tab.selection()[..] else {
-            return self.fail(tr("Чтобы переименовать, выделите что-нибудь одно", "Select a single item to rename it").into());
+            return self.begin_names();
         };
         self.rename = Some(Rename {
             pane,
@@ -931,6 +1102,34 @@ impl App {
         tab.reveal = true;
     }
 
+    /// Выделено несколько: новые имена задаются правилом.
+    fn begin_names(&mut self) {
+        let tab = self.panes[self.active].tab();
+        let items: Vec<names::Item> = tab.selection().iter().map(|e| (e.name.clone(), e.is_dir)).collect();
+        if items.is_empty() {
+            return self.fail(tr("Выделите, что переименовать", "Select what to rename").into());
+        }
+        if tab.disk.is_some() {
+            return self.fail(tr("Из результатов поиска можно переименовывать только по одному", "Search results can only be renamed one by one").into());
+        }
+        let present = tab.listing.entries.iter().map(|e| e.text.to_string());
+        self.names = Some(Names::new(tab.path.clone(), items, present));
+    }
+
+    fn names_ui(&mut self, ctx: &egui::Context) {
+        let Some(answer) = self.names.as_mut().and_then(|names| names.ui(ctx)) else { return };
+        self.names = None;
+        if let names::Answer::Rename(list) = answer {
+            self.actions.push(Action::Work(Work::Names(list), true));
+        }
+        ctx.request_repaint();
+    }
+
+    /// Открыто окошко, которому принадлежат все щелчки и клавиши.
+    fn is_asking(&self) -> bool {
+        self.confirm.is_some() || self.names.is_some()
+    }
+
     /// Новая папка появилась в списке: предлагает дать ей имя.
     fn name_new(&mut self) {
         let Some((n, id, name)) = &self.naming else { return };
@@ -938,7 +1137,7 @@ impl App {
         if tab.listing.is_reading() && tab.id == *id {
             return;
         }
-        let here = tab.id == *id && self.active == *n && !self.typing && self.confirm.is_none();
+        let here = tab.id == *id && self.active == *n && !self.typing && !self.is_asking();
         let ready = here && tab.selected().is_some_and(|entry| entry.name == *name);
         self.naming = None;
         if ready {
@@ -1088,6 +1287,16 @@ impl App {
             ctx.input_mut(|i| i.events.retain(|e| !ours(e)));
             return;
         }
+        if let Some(names) = &self.names {
+            // Остальное достаётся полям ввода.
+            if pressed(none, Key::Enter)
+                && let Ok(list) = names.ready()
+            {
+                self.names = None;
+                self.actions.push(Action::Work(Work::Names(list), true));
+            }
+            return;
+        }
         if self.rename.is_some() {
             if pressed(none, Key::Enter) {
                 self.commit_rename(true);
@@ -1143,7 +1352,10 @@ impl App {
             self.focus_omni(ctx, true);
         }
         if pressed(ctrl | Modifiers::SHIFT, Key::F) {
-            self.actions.push(Action::WholeDisk(self.active, true));
+            self.actions.push(Action::Seek(self.active, Where::Disk));
+        }
+        if pressed(ctrl, Key::G) {
+            self.actions.push(Action::Seek(self.active, Where::Inside));
         }
         if pressed(ctrl, Key::F) {
             self.omni = self.pane().tab().filter.clone();
@@ -1474,9 +1686,36 @@ impl App {
                 if tool(ui, true, pane.view.hidden, glyph::EYE, hint).clicked() {
                     pane.show_hidden(!pane.view.hidden);
                 }
+                let gear = tool(ui, true, false, glyph::GEAR, tr("Настройки", "Settings"));
+                let menu = egui::Popup::menu(&gear).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                if menu.show(|ui| self.settings_ui(ui)).is_none() {
+                    // Меню Проводника могли поменять и без нас, поэтому спросим снова.
+                    self.in_explorer = None;
+                }
                 ui.add_space(4.0);
                 self.omni_ui(ui);
             });
+        });
+    }
+
+    fn settings_ui(&mut self, ui: &mut Ui) {
+        ui.set_width(300.0);
+        let line = ui.visuals().weak_text_color().gamma_multiply(0.6);
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, line);
+        let mut on = *self.in_explorer.get_or_insert_with(explorer::is_on);
+        let title = tr("«Открыть в FilerMan» в меню Проводника", "“Open in FilerMan” in the Explorer menu");
+        let hint = tr("Правая кнопка по папке или диску. В Windows 11 строка лежит в «Показать дополнительные параметры»", "Right-click a folder or a drive. In Windows 11 it is under “Show more options”");
+        if ui.checkbox(&mut on, title).on_hover_text(hint).changed() {
+            self.in_explorer = None;
+            if let Err(error) = explorer::set(on) {
+                self.fail(say!("Не получилось: {error}", "Did not work: {error}"));
+            }
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if let Some(page) = self.update.button(ui, true) {
+                self.in_background(ui.ctx(), move |window| shell::browse(window, &page));
+            }
         });
     }
 
@@ -1520,24 +1759,40 @@ impl App {
             }
         }
         // Где искать. В узком окне остаётся одна кнопка-переключатель.
-        let disk = disk_name(&self.disk_of(&self.panes[self.active].tab().path));
-        let choices: &[(&str, bool)] = &[(tr("Папка", "Folder"), false), (&disk, true)];
-        for &(title, on) in choices[usize::from(rect.width() < 380.0)..].iter().rev() {
+        let tab = self.panes[self.active].tab();
+        let now = match (whole, tab.inside) {
+            (false, _) => Where::Folder,
+            (true, true) => Where::Inside,
+            (true, false) => Where::Disk,
+        };
+        let disk = disk_name(&self.disk_of(&tab.path));
+        let all = [(tr("Папка", "Folder"), Where::Folder), (tr("В файлах", "In files"), Where::Inside), (&disk, Where::Disk)];
+        let choices = &all[if rect.width() < 420.0 { 2 } else { 0 }..];
+        for &(title, place) in choices.iter().rev() {
             let font = FontId::proportional(12.5);
             let size = ui.painter().layout_no_wrap(title.to_owned(), font, weak).size();
             let at = Rect::from_x_y_ranges(inner.right() - size.x - 16.0..=inner.right(), rect.shrink(5.0).y_range());
             inner.max.x = at.left() - 3.0;
-            let button = ui.interact(at, ui.scope_id().with(("where", on)), Sense::click());
-            pill(ui, at, &button, on == whole);
-            let color = if on == whole { ACCENT } else { weak };
+            let button = ui.interact(at, ui.scope_id().with(("where", place as u8)), Sense::click());
+            pill(ui, at, &button, place == now);
+            let color = if place == now { ACCENT } else { weak };
             text(ui, Pos2::new(at.left() + 8.0, at.center().y), at.right(), title, 12.5, color);
-            let hint = if on { tr("Искать на всём диске (Ctrl+Shift+F)", "Search the whole drive (Ctrl+Shift+F)") } else { tr("Искать только в этой папке", "Search this folder only") };
+            let hint = match place {
+                Where::Disk => tr("Искать на всём диске (Ctrl+Shift+F)", "Search the whole drive (Ctrl+Shift+F)"),
+                Where::Inside => tr("Искать текст внутри файлов этой папки и вложенных (Ctrl+G)", "Search for text inside the files of this folder and its subfolders (Ctrl+G)"),
+                Where::Folder => tr("Искать только в этой папке", "Search this folder only"),
+            };
             if button.on_hover_text(hint).clicked() {
-                self.actions.push(Action::WholeDisk(self.active, on && !(whole && choices.len() == 1)));
+                let again = choices.len() == 1 && place == now;
+                self.actions.push(Action::Seek(self.active, if again { Where::Folder } else { place }));
             }
         }
         inner.max.x -= 4.0;
-        let hint = if whole { tr("Имя файла или его часть", "File name or part of it") } else { tr("Путь или поиск в этой папке", "Path or search in this folder") };
+        let hint = match now {
+            Where::Disk => tr("Имя файла или его часть", "File name or part of it"),
+            Where::Inside => tr("Слова из файла", "Words from the file"),
+            Where::Folder => tr("Путь или поиск в этой папке", "Path or search in this folder"),
+        };
         let edit = TextEdit::singleline(&mut self.omni)
             .id(Self::omni_id())
             .hint_text(hint)
@@ -1612,8 +1867,17 @@ impl App {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let here = self.panes[self.active].tab().path.clone();
-            side_title(ui, tr("Места", "Places"));
             let mut chosen = Vec::new();
+            if !self.favorites.is_empty() {
+                side_title(ui, tr("Избранное", "Favorites"));
+                for path in &self.favorites {
+                    let icon = self.icons.get(&IconId::Own(path.clone())).map(|t| t.id());
+                    let row = side_row(ui, &name_of(path), icon, here == *path, None);
+                    chosen.push((row.on_hover_text(path.display().to_string()), path));
+                }
+                ui.add_space(10.0);
+            }
+            side_title(ui, tr("Места", "Places"));
             for place in &self.places {
                 let icon = self.icons.get(&IconId::Own(place.path.clone())).map(|t| t.id());
                 chosen.push((side_row(ui, place.title.get(), icon, here == place.path, None), &place.path));
@@ -1634,7 +1898,8 @@ impl App {
                 if response.middle_clicked() {
                     self.actions.push(Action::NewTab(self.active, path.clone()));
                 }
-                folder_menu(response, &mut self.actions, self.active, path, None, false);
+                let starred = self.favorites.contains(path);
+                folder_menu(response, &mut self.actions, self.active, path, None, false, starred);
             }
         });
     }
@@ -1644,7 +1909,7 @@ impl App {
         if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p)))
             && !egui::Popup::is_any_open(ui.ctx())
             && self.preview.is_none()
-            && self.confirm.is_none()
+            && !self.is_asking()
         {
             self.active = n;
         }
@@ -1728,6 +1993,7 @@ impl App {
         let mut chosen = None;
         for (sort, title, range, right) in [
             (SortBy::Name, tr("Имя", "Name"), Some((columns.name.0 - 24.0, columns.name.1)), false),
+            (SortBy::Kind, tr("Тип", "Type"), columns.kind, false),
             (SortBy::Size, tr("Размер", "Size"), Some(columns.size), true),
             (SortBy::Modified, tr("Изменён", "Modified"), columns.date, true),
         ] {
@@ -1792,6 +2058,7 @@ impl App {
             self.actions.push(Action::System(On::Inside));
         } else {
             let here = self.panes[n].tab().disk.is_none();
+            let mut sorted = None;
             empty.context_menu(|ui| {
                 if ui.button(tr("Новая папка", "New folder")).clicked() {
                     self.actions.push(Action::NewFolder);
@@ -1799,11 +2066,29 @@ impl App {
                 if ui.button(tr("Вставить", "Paste")).clicked() {
                     self.actions.push(Action::Paste);
                 }
+                ui.menu_button(tr("Сортировать", "Sort by"), |ui| {
+                    for (sort, title) in [
+                        (SortBy::Name, tr("По имени", "Name")),
+                        (SortBy::Kind, tr("По типу", "Type")),
+                        (SortBy::Size, tr("По размеру", "Size")),
+                        (SortBy::Modified, tr("По дате", "Date modified")),
+                    ] {
+                        if ui.radio(self.panes[n].view.sort == sort, title).clicked() {
+                            sorted = Some(sort);
+                            ui.close();
+                        }
+                    }
+                });
                 if here {
+                    let path = &self.panes[n].tab().path;
+                    star_menu(ui, &mut self.actions, path, self.favorites.contains(path));
                     ui.separator();
                     system_menu(ui, &mut self.actions, On::Inside);
                 }
             });
+            if let Some(sort) = sorted {
+                self.panes[n].sort_by(sort);
+            }
         }
         if offer {
             let title = say!("Искать на всём диске ({})", "Search the whole drive ({})", disk_name(&self.disk_of(&self.panes[n].tab().path)));
@@ -1813,7 +2098,7 @@ impl App {
             pill(ui, place, &button, true);
             ui.painter().text(at, Align2::CENTER_CENTER, title, FontId::proportional(13.5), ACCENT);
             if button.clicked() {
-                self.actions.push(Action::WholeDisk(n, true));
+                self.actions.push(Action::Seek(n, Where::Disk));
             }
             // Списка сейчас нет, а его пустая область забрала бы щелчок.
             let tab = self.panes[n].tab_mut();
@@ -1877,7 +2162,7 @@ impl App {
         let Some(over) = &self.over else { return };
         let at = Pos2::new(over.at.0 as f32, over.at.1 as f32) / ui.ctx().pixels_per_point();
         let seen = rect.intersect(ui.clip_rect());
-        if seen.contains(at) && self.preview.is_none() && self.confirm.is_none() {
+        if seen.contains(at) && self.preview.is_none() && !self.is_asking() {
             let rect = rect.shrink(1.0);
             self.landing = Some(Landing { path: path.to_owned(), pane, rect });
         }
@@ -2029,7 +2314,7 @@ impl App {
 
         let path = tab.path_of(entry);
         let is_dir = entry.is_dir;
-        let found = tab.disk.is_some();
+        let (found, in_zip) = (tab.disk.is_some(), tab.zip);
         if tiles && !response.context_menu_opened() && self.band.is_none() {
             let size = size_text(entry);
             let date = format::date(entry.modified, self.now);
@@ -2056,7 +2341,11 @@ impl App {
                 }
                 self.active = n;
                 self.leave_omni(ui.ctx());
-                drag::begin(self.selected_paths());
+                if self.panes[n].tab().zip {
+                    self.fail(tr("Из архива файлы достают копированием: Ctrl+C или кнопка «Копировать»", "To take files out of an archive, copy them: Ctrl+C or the “Copy” button").into());
+                } else {
+                    drag::begin(self.selected_paths());
+                }
             }
         }
         if self.active == n && self.panes[n].tab().cursor == Some(row) {
@@ -2070,11 +2359,15 @@ impl App {
         if response.secondary_clicked() && shift {
             self.actions.push(Action::System(On::Selected { keys: false }));
         } else if is_dir {
-            folder_menu(&response, &mut self.actions, n, &path, Some(one), found);
+            let starred = self.favorites.contains(&path);
+            folder_menu(&response, &mut self.actions, n, &path, Some(one), found, starred);
         } else {
             response.context_menu(|ui| {
                 if ui.button(tr("Открыть", "Open")).clicked() {
                     self.actions.push(Action::Enter(n, path.clone()));
+                }
+                if archive::is_zip(&path) && !in_zip && ui.button(tr("Открыть в другой программе", "Open in another program")).clicked() {
+                    self.actions.push(Action::Launch(path.clone()));
                 }
                 if found && ui.button(REVEAL.get()).clicked() {
                     self.actions.push(Action::Reveal(n, path.clone()));
@@ -2130,7 +2423,6 @@ impl App {
     fn bar(&mut self, ui: &mut Ui) {
         let any = self.panes[self.active].tab().selected().is_some()
             || !self.panes[self.active].tab().marks.is_empty();
-        let one = self.panes[self.active].tab().marks.len() <= 1;
         let side = if self.active == 0 { tr("вправо", "right") } else { tr("влево", "left") };
         // В узком окне остаются одни значки, подписи — в подсказках.
         let short = ui.available_width() < 700.0;
@@ -2154,7 +2446,7 @@ impl App {
                 button(true, glyph::PASTE, tr("Вставить", "Paste"), "Ctrl+V", Action::Paste);
             }
             button(true, glyph::NEW, tr("Новая папка", "New folder"), "Ctrl+Shift+N", Action::NewFolder);
-            button(any && one, glyph::RENAME, tr("Переименовать", "Rename"), "F2", Action::Rename);
+            button(any, glyph::RENAME, tr("Переименовать", "Rename"), "F2", Action::Rename);
             button(any, glyph::BIN, tr("В корзину", "Recycle"), "Delete", Action::Recycle);
             let hint = self.history.last().map_or(String::new(), |(what, _)| format!("Ctrl+Z: {what}"));
             button(!self.history.is_empty(), glyph::UNDO, tr("Отменить", "Undo"), &hint, Action::Undo);
@@ -2186,6 +2478,20 @@ impl App {
             return String::new();
         }
         let mut line = say!("Найдено: {}", "Found: {}", format::number(tab.listing.shown.len()));
+        if tab.inside {
+            if tab.filter.trim().chars().count() < inside::SHORTEST {
+                return String::new();
+            }
+            line += &say!(". Проверено файлов: {}", ". Files checked: {}", format::number(tab.listing.looked));
+            if tab.listing.is_reading() {
+                line += tr(", ищу…", ", searching…");
+            } else if tab.listing.capped {
+                line += tr(". Показано не всё: наберите больше слов", ". Not everything is shown: type more words");
+            } else if !hidden {
+                line += tr(". Без скрытых файлов", ". Hidden files not included");
+            }
+            return line;
+        }
         if tab.listing.capped {
             line = say!("Показаны первые {}, уточните имя", "First {} shown, type more of the name", format::number(search::LIMIT));
         }
@@ -2266,6 +2572,9 @@ fn row_look(
         let font = FontId::proportional(12.5);
         ui.painter().text(Pos2::new(x, y), Align2::RIGHT_CENTER, text, font, weak);
     };
+    if let Some((left, end)) = columns.kind {
+        text(ui, Pos2::new(left, y), end, &entry.extension().to_uppercase(), 12.5, weak);
+    }
     right(columns.size.1, size_text(entry));
     // Доля от самого большого в списке: сразу видно, что занимает место.
     let whole = columns.size.1 - columns.size.0;
@@ -2344,6 +2653,8 @@ impl Grid {
 
 struct Columns {
     name: (f32, f32),
+    /// Расширение: видно и по имени, поэтому только в широкой панели.
+    kind: Option<(f32, f32)>,
     size: (f32, f32),
     /// В узкой панели даты нет: имя важнее.
     date: Option<(f32, f32)>,
@@ -2354,7 +2665,9 @@ impl Columns {
         let right = rect.right() - 14.0;
         let date = (rect.width() >= 360.0).then_some((right - 104.0, right));
         let right = if date.is_some() { right - 112.0 } else { right };
-        Self { name: (rect.left() + 38.0, right - 84.0), size: (right - 74.0, right), date }
+        let kind = (rect.width() >= 560.0).then_some((right - 148.0, right - 90.0));
+        let end = kind.map_or(right - 84.0, |(left, _)| left - 8.0);
+        Self { name: (rect.left() + 38.0, end), kind, size: (right - 74.0, right), date }
     }
 }
 
@@ -2587,6 +2900,7 @@ fn folder_menu(
     path: &Path,
     edit: Option<bool>,
     found: bool,
+    starred: bool,
 ) {
     response.context_menu(|ui| {
         if ui.button(tr("Открыть", "Open")).clicked() {
@@ -2598,11 +2912,22 @@ fn folder_menu(
         if ui.button(tr("Открыть в другой панели", "Open in the other pane")).clicked() {
             actions.push(Action::OtherPane(n, path.to_owned()));
         }
+        star_menu(ui, actions, path, starred);
         if found && ui.button(REVEAL.get()).clicked() {
             actions.push(Action::Reveal(n, path.to_owned()));
         }
         common_menu(ui, actions, path, edit);
     });
+}
+
+fn star_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path, starred: bool) {
+    let title = match starred {
+        true => tr("Убрать из избранного", "Remove from favorites"),
+        false => tr("Добавить в избранное", "Add to favorites"),
+    };
+    if ui.button(title).clicked() {
+        actions.push(Action::Star(path.to_owned()));
+    }
 }
 
 fn common_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path, edit: Option<bool>) {
@@ -2617,7 +2942,7 @@ fn common_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path, edit: Option
         if ui.button(tr("Копировать", "Copy")).clicked() {
             actions.push(Action::Clip { cut: false });
         }
-        if one && ui.button(tr("Переименовать", "Rename")).clicked() {
+        if ui.button(if one { tr("Переименовать", "Rename") } else { tr("Переименовать…", "Rename…") }).clicked() {
             actions.push(Action::Rename);
         }
         if ui.button(tr("В корзину", "Recycle")).clicked() {
@@ -2650,6 +2975,7 @@ fn system_menu(ui: &mut Ui, actions: &mut Vec<Action>, on: On) {
     }
 }
 
+const READ_ONLY: Text = Text("Внутри архива ничего менять нельзя. Скопируйте файлы в обычную папку", "Nothing can be changed inside an archive. Copy the files to an ordinary folder");
 const ERASED: Text = Text("Удалено насовсем", "Deleted permanently");
 const REVEAL: Text = Text("Открыть папку с этим файлом", "Open the folder with this file");
 
@@ -2687,9 +3013,12 @@ fn note(tab: &Tab) -> Option<String> {
         return None;
     }
     if let Some(disk) = &tab.disk {
+        let short = tab.filter.trim().chars().count() < inside::SHORTEST;
         return Some(match tab.filter.trim() {
+            _ if tab.inside && short => tr("Наберите слова, которые есть в файле", "Type words that are in the file").into(),
             "" => tr("Наберите имя файла или его часть", "Type a file name or part of it").into(),
             _ if tab.listing.is_reading() || tab.seek.is_some() => tr("Ищу…", "Searching…").into(),
+            _ if tab.inside => tr("В файлах этой папки такого текста нет", "There is no such text in the files of this folder").into(),
             _ => say!("{}: ничего не найдено", "{}: nothing found", disk_name(disk)),
         });
     }
