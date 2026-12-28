@@ -2,6 +2,7 @@
 
 mod app;
 mod beat;
+mod crash;
 mod drag;
 mod folder;
 mod format;
@@ -27,22 +28,49 @@ mod watch;
 mod wheel;
 mod window;
 
+use std::cell::RefCell;
+use std::process::ExitCode;
+use std::rc::Rc;
+
 use egui::{Color32, FontId, TextStyle, Theme};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
 };
 
-fn main() -> Result<(), winit::error::EventLoopError> {
+fn main() -> ExitCode {
+    let log = prefs::path().map(|file| file.with_file_name("crash.log"));
+    crash::watch("FilerMan", log, || {});
+    match work() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            crash::tell(&format!("Не удалось открыть окно: {error}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn work() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = egui::Context::default();
     let file = prefs::path();
     let saved = file.as_deref().map(prefs::load_own).unwrap_or_default();
     // Папки начинают читаться раньше окна, чтобы список был готов к первому кадру.
-    let mut app = app::App::new(&ctx, &saved);
+    let app = app::App::new(&ctx, &saved);
     let hwnd = app.window.clone();
     let busy = app.busy.clone();
     use_windows_font(&ctx);
     let animate = windows_animates();
     use_style(&ctx, animate);
+    let app = Rc::new(RefCell::new(app));
+    let save = {
+        let app = Rc::clone(&app);
+        move |size| {
+            // Занято, только если Windows выключается посреди кадра: тогда останутся прежние настройки.
+            if let (Some(file), Ok(app)) = (&file, app.try_borrow()) {
+                // Сообщить об ошибке уже негде; в следующий раз будет обычный вид.
+                let _ = prefs::save(file, &app.prefs(size));
+            }
+        }
+    };
     let closed = window::run(
         window::Settings {
             title: "FilerMan",
@@ -54,12 +82,10 @@ fn main() -> Result<(), winit::error::EventLoopError> {
         },
         ctx,
         move |handle| hwnd.store(handle, std::sync::atomic::Ordering::Relaxed),
-        |ui| app.show(ui),
+        save.clone(),
+        |ui| app.borrow_mut().show(ui),
     )?;
-    if let Some(file) = &file {
-        // Окно уже закрыто, сообщить об ошибке негде; в следующий раз будет обычный вид.
-        let _ = prefs::save(file, &app.prefs(closed.size));
-    }
+    save(closed.size);
     // Окна из меню Windows связаны с окном программы, поэтому оно исчезает последним.
     menu::wait_for_windows();
     drop(closed);
