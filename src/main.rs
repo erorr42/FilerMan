@@ -15,6 +15,7 @@ mod icons;
 mod inside;
 mod lang;
 mod locks;
+mod map;
 mod menu;
 mod names;
 mod ops;

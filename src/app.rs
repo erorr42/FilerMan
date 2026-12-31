@@ -25,6 +25,7 @@ use crate::format;
 use crate::icons::{self, IconId, Icons};
 use crate::lang::{Text, is_english, say, set_english, tr};
 use crate::locks::Holders;
+use crate::map::Map;
 use crate::menu::{Answer, Menus, Ours, Target, What};
 use crate::names::{self, Names};
 use crate::ops::{self, Busy, Outcome, Step, Work};
@@ -153,6 +154,8 @@ enum Action {
     /// Найти одинаковые файлы в этой папке.
     Twins(PathBuf),
     Terminal(PathBuf),
+    /// Карта: что занимает место в этой папке.
+    Map(PathBuf),
 }
 
 /// Окошко с отчётом поверх списка.
@@ -161,6 +164,7 @@ pub enum Tool {
     Sum(Sum),
     Compare(Compare),
     Twins(Twins),
+    Map(Map),
 }
 
 impl Tool {
@@ -170,6 +174,7 @@ impl Tool {
             Self::Sum(tool) => tool.ui(ctx),
             Self::Compare(tool) => tool.ui(ctx),
             Self::Twins(tool) => tool.ui(ctx),
+            Self::Map(tool) => tool.ui(ctx),
         }
     }
 
@@ -180,6 +185,7 @@ impl Tool {
             Self::Sum(tool) => tool.is_working(),
             Self::Compare(tool) => tool.is_working(),
             Self::Twins(tool) => tool.is_working(),
+            Self::Map(tool) => tool.is_working(),
         }
     }
 }
@@ -857,6 +863,7 @@ impl App {
                 Ok(tool) => self.tool = Some(Tool::Twins(tool)),
                 Err(error) => self.fail(error),
             },
+            Action::Map(path) => self.tool = Some(Tool::Map(Map::start(ctx, path))),
             #[cfg(test)]
             Action::Terminal(path) => self.terminals.push(path),
             #[cfg(not(test))]
@@ -1106,6 +1113,10 @@ impl App {
             dialog::Ask::Work(work) => {
                 self.tool = None;
                 self.actions.push(Action::Work(work, false));
+            }
+            dialog::Ask::Reveal(path) => {
+                self.tool = None;
+                self.actions.push(Action::Reveal(self.active, path));
             }
             dialog::Ask::Show(path) => self.actions.push(Action::ShowInExplorer(path)),
             dialog::Ask::Fail(text) => {
@@ -1525,6 +1536,10 @@ impl App {
         }
         if pressed(ctrl | Modifiers::SHIFT, Key::F) {
             self.actions.push(Action::Seek(self.active, Where::Disk));
+        }
+        if pressed(ctrl, Key::M) && !self.pane().tab().zip {
+            let path = self.pane().tab().path.clone();
+            self.actions.push(Action::Map(path));
         }
         if pressed(ctrl, Key::D) {
             self.actions.push(Action::Compare);
@@ -3141,6 +3156,9 @@ fn more_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path, edit: Option<b
 }
 
 fn more_folder_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path) {
+    if ui.button(tr("Карта: что занимает место", "Map: what takes space")).clicked() {
+        actions.push(Action::Map(path.to_owned()));
+    }
     if ui.button(tr("Найти одинаковые файлы", "Find identical files")).clicked() {
         actions.push(Action::Twins(path.to_owned()));
     }

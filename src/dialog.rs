@@ -54,6 +54,8 @@ pub enum Ask {
     Work(Work),
     /// Показать файл в Проводнике, окошко остаётся.
     Show(PathBuf),
+    /// Закрыть окошко и выделить это в списке.
+    Reveal(PathBuf),
     Fail(String),
 }
 

@@ -965,6 +965,29 @@ fn finds_copies_and_keeps_one() {
 }
 
 #[test]
+fn map_shows_what_takes_space() {
+    let (folder, left, right) = sample("map-ui");
+    folder.file("слева/Альбом/Лето/фильм.mkv", 3_000_000);
+    folder.file("слева/Альбом/обложка.png", 60_000);
+    let mut h = Harness::new(&left, &right);
+    h.key(Key::M, Modifiers::CTRL);
+    assert!(h.shows("Что занимает место: слева"), "{:?}", h.texts);
+    assert!(h.shows("Альбом · 2,9 МБ") && h.shows("фильм.mkv") && h.shows("видео"), "{:?}", h.texts);
+    // Двойной щелчок по папке открывает её на всю карту, кнопка возвращает назад.
+    h.double_click("Альбом · 2,9 МБ");
+    assert!(h.shows("Лето · 2,9 МБ") && !h.shows("Альбом · 2,9 МБ"), "{:?}", h.texts);
+    h.click("↑ Выше");
+    assert!(h.shows("Альбом · 2,9 МБ"));
+    h.click("фильм.mkv");
+    h.click("Показать в списке");
+    assert_eq!((h.path(0), h.selected(0)), (left.join("Альбом\\Лето").as_path(), Some("фильм.mkv")));
+    let album = h.position("фильм.mkv");
+    h.key(Key::Backspace, Modifiers::NONE);
+    more(&mut h, album, "Карта: что занимает место");
+    assert!(h.shows("Что занимает место: Лето"), "{:?}", h.texts);
+}
+
+#[test]
 fn shows_the_checksum() {
     let (_folder, left, right) = sample("sum-ui");
     std::fs::write(left.join("abc.txt"), "abc").unwrap();
@@ -1013,7 +1036,7 @@ fn tool_pictures() {
     let (mut child, _) = crate::locks::tests::run_from(&folder);
     crate::lang::set_english(std::env::var_os("FILER_ENGLISH").is_some());
     for (theme, prefix) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
-        for name in ["compare", "twins", "sum", "holders", "menu"] {
+        for name in ["compare", "twins", "sum", "holders", "menu", "map"] {
             let mut h = Harness::fresh(&left, &right);
             crate::use_windows_font(&h.ctx);
             h.ctx.set_theme(theme);
@@ -1027,6 +1050,7 @@ fn tool_pictures() {
                         "compare" => Some(Tool::Compare(crate::compare::Compare::start(&ctx, left.clone(), right.clone()).unwrap())),
                         "twins" => Some(Tool::Twins(crate::twins::Twins::start(&ctx, left.clone(), true).unwrap())),
                         "sum" => Some(Tool::Sum(crate::sum::Sum::start(&ctx, left.join("кот.jpg")))),
+                        "map" => Some(Tool::Map(crate::map::Map::start(&ctx, std::env::var_os("FILER_MAP").map_or(folder.0.clone(), PathBuf::from)))),
                         "holders" => Some(Tool::Holders(crate::locks::Holders::start(&ctx, vec![folder.0.clone()]))),
                         _ => None,
                     };
