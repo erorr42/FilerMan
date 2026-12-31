@@ -22,6 +22,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+use crate::lang::{say, tr};
+
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 /// Что сделать при вставке: так Проводник отличает «Вырезать» от «Копировать».
@@ -49,8 +51,8 @@ pub fn show_in_folder(path: &Path) -> Result<(), String> {
     };
     match code {
         Some(code) if code >= 0 => Ok(()),
-        Some(code) => Err(format!("Проводник не открыл папку (0x{code:08X})")),
-        None => Err("Файл не найден".into()),
+        Some(code) => Err(say!("Проводник не открыл папку (0x{code:08X})", "Explorer did not open the folder (0x{code:08X})")),
+        None => Err(tr("Файл не найден", "File not found").into()),
     }
 }
 
@@ -58,16 +60,38 @@ pub fn show_in_folder(path: &Path) -> Result<(), String> {
 /// Открывает файл так же, как двойной щелчок в Проводнике. Может занять время, поэтому
 /// не для потока окна.
 pub fn open(window: isize, path: &Path) -> Result<(), String> {
-    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
-    let file = wide(path);
     // Программы ищут свои файлы рядом с собой.
-    let folder = wide(path.parent().unwrap_or(path));
+    execute(window, path, path.parent().unwrap_or(path), "")
+}
+
+/// Открывает страницу в браузере. Тоже не для потока окна.
+pub fn browse(window: isize, address: &str) -> Result<(), String> {
+    execute(window, Path::new(address), Path::new(""), "")
+}
+
+/// Открывает терминал в этой папке: Windows Terminal, а если его нет — PowerShell.
+#[cfg_attr(test, allow(dead_code))]
+pub fn terminal(window: isize, folder: &Path) -> Result<(), String> {
+    // Пути полные: иначе Windows запустила бы файл с таким же именем из самой этой папки.
+    let place = |name: &str| std::env::var_os(name).map(PathBuf::from).unwrap_or_default();
+    let new = place("LOCALAPPDATA").join("Microsoft\\WindowsApps\\wt.exe");
+    // Это не обычный файл, а псевдоним приложения из Store: `exists` о нём сказал бы «нет».
+    if new.symlink_metadata().is_ok() {
+        return execute(window, &new, folder, "-d .");
+    }
+    execute(window, &place("SystemRoot").join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"), folder, "")
+}
+
+fn execute(window: isize, file: &Path, folder: &Path, parameters: &str) -> Result<(), String> {
+    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
+    let (file, folder, parameters) = (wide(file), wide(folder), wide(Path::new(parameters)));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC,
         hwnd: window as HWND,
         lpFile: file.as_ptr(),
-        lpDirectory: folder.as_ptr(),
+        lpParameters: if parameters.len() > 1 { parameters.as_ptr() } else { null() },
+        lpDirectory: if folder.len() > 1 { folder.as_ptr() } else { null() },
         nShow: SW_SHOWNORMAL,
         ..Default::default()
     };

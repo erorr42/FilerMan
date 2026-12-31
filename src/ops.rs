@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{E_ABORT, HWND};
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, IBindCtx,
@@ -27,6 +27,7 @@ use windows::Win32::UI::Shell::{
 use windows_core::{HRESULT, HSTRING, PCWSTR, Ref, implement};
 
 use crate::folder::long;
+use crate::lang::{say, tr};
 
 /// Пользователь сам прервал операцию.
 const CANCELLED: [HRESULT; 3] = [HRESULT(0x8007_04C7_u32 as i32), HRESULT(0x8027_0000_u32 as i32),
@@ -37,11 +38,17 @@ pub enum Work {
     Copy(Vec<PathBuf>, PathBuf),
     Move(Vec<PathBuf>, PathBuf),
     Rename(PathBuf, OsString),
+    /// Много новых имён сразу. Порядок важен: имя может освободиться по ходу дела.
+    Names(Vec<(PathBuf, OsString)>),
     Recycle(Vec<PathBuf>),
     /// Удалить мимо корзины. Согласие уже получено.
     Erase(Vec<PathBuf>),
     /// Новая папка внутри этой.
     NewFolder(PathBuf),
+    /// Пустой текстовый файл в этой папке.
+    NewFile(PathBuf),
+    /// Каждый файл — в свою папку: так одна папка догоняет другую.
+    Sync(Vec<(PathBuf, PathBuf)>),
     Undo(Vec<Step>),
 }
 
@@ -64,6 +71,8 @@ pub struct Outcome {
     pub erased: Vec<PathBuf>,
     /// Осталось на месте, потому что корзины здесь нет.
     pub no_bin: Vec<PathBuf>,
+    /// Осталось на прежнем месте, хотя должно было уйти: возможно, файл занят.
+    pub stuck: Vec<PathBuf>,
     /// Все удавшиеся пути, их выделит список.
     pub made: Vec<PathBuf>,
     pub error: Option<String>,
@@ -115,12 +124,13 @@ enum Way {
     Move,
     Copy,
     New,
+    NewFile,
     Erase,
 }
 
 /// Одна просьба к Windows.
 struct Request {
-    /// Что взять; для новой папки — её будущий путь.
+    /// Что взять; для новой папки или файла — будущий путь.
     from: PathBuf,
     /// Папка и имя назначения; `None` — удалить.
     to: Option<(PathBuf, OsString)>,
@@ -166,12 +176,30 @@ fn requests(work: Work) -> Vec<Request> {
             }
             vec![Request { from, to, way: Way::Move, undo: None }]
         }
+        Work::Names(list) => list
+            .into_iter()
+            .filter_map(|(from, name)| {
+                let to = Some((from.parent()?.to_owned(), name));
+                Some(Request { from, to, way: Way::Move, undo: None })
+            })
+            .collect(),
         Work::Recycle(from) => away(from, Way::Move),
         Work::Erase(from) => away(from, Way::Erase),
         Work::NewFolder(to) => {
-            let name = free_name(&to);
+            let name = free_name(&to, tr("Новая папка", "New folder"), "");
             vec![Request { from: to.join(&name), to: Some((to, name)), way: Way::New, undo: None }]
         }
+        Work::NewFile(to) => {
+            let name = free_name(&to, tr("Новый текстовый файл", "New text file"), ".txt");
+            vec![Request { from: to.join(&name), to: Some((to, name)), way: Way::NewFile, undo: None }]
+        }
+        Work::Sync(list) => list
+            .into_iter()
+            .filter_map(|(from, to)| {
+                let name = from.file_name()?.to_owned();
+                Some(Request { from, to: Some((to, name)), way: Way::Copy, undo: None })
+            })
+            .collect(),
         Work::Undo(steps) => steps
             .into_iter()
             .rev()
@@ -186,9 +214,9 @@ fn requests(work: Work) -> Vec<Request> {
     }
 }
 
-/// «Новая папка», а если такая уже есть — с номером, как в Проводнике.
-fn free_name(folder: &Path) -> OsString {
-    let names = std::iter::once("Новая папка".to_owned()).chain((2..).map(|n| format!("Новая папка ({n})")));
+/// Это имя, а если такое уже есть — с номером, как в Проводнике: «Новая папка (2)».
+pub fn free_name(folder: &Path, name: &str, extension: &str) -> OsString {
+    let names = std::iter::once(format!("{name}{extension}")).chain((2..).map(|n| format!("{name} ({n}){extension}")));
     names.map(OsString::from).find(|name| !exists(&folder.join(name))).unwrap_or_default()
 }
 
@@ -202,6 +230,8 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
     // Что занято до начала: заменённое отменить нельзя, и трогать его при отмене тоже.
     let mut taken = HashSet::new();
     let mut queued = Vec::new();
+    // Что к этому времени уже получит другое имя: сейчас оно занято, а к своей очереди свободно.
+    let mut freed = HashSet::new();
     // SAFETY: условия функции; строки живут дольше вызовов.
     let result: windows_core::Result<()> = unsafe {
         (|| {
@@ -218,7 +248,7 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
             // Копия рядом с оригиналом получает новое имя.
             let beside = |r: &Request| {
                 let near = r.to.as_ref().is_some_and(|(to, _)| r.from.parent() == Some(to));
-                matches!(r.way, Way::Copy | Way::New) && near
+                matches!(r.way, Way::Copy | Way::New | Way::NewFile) && near
             };
             if requests.iter().any(beside) {
                 flags |= FOF_RENAMEONCOLLISION;
@@ -229,8 +259,8 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
             }
             let sink: IFileOperationProgressSink = Sink { log: Rc::clone(&log), erase }.into();
             for request in requests {
-                if let Some(name) = occupied(&request) {
-                    outcome.error = Some(format!("Имя «{name}» здесь уже занято"));
+                if let Some(name) = occupied(&request, &freed) {
+                    outcome.error = Some(say!("Имя «{name}» здесь уже занято", "The name “{name}” is already taken here"));
                     outcome.left.extend(request.undo);
                     continue;
                 }
@@ -239,8 +269,11 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
                         let target = request.to.as_ref().map(|(to, name)| to.join(name));
                         let busy = target.is_some_and(|target| {
                             let same = lower(&target) == lower(&request.from);
-                            !taken.insert(lower(&target)) || !same && exists(&target)
+                            !taken.insert(lower(&target)) || !same && exists(&target) && !freed.contains(&lower(&target))
                         });
+                        if request.way == Way::Move {
+                            freed.insert(lower(&request.from));
+                        }
                         queued.push((request, key, busy));
                     }
                     Err(error) => {
@@ -277,13 +310,15 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
             _ => {
                 if log.no_bin && request.to.is_none() && !gone {
                     outcome.no_bin.push(request.from);
+                } else if matches!(request.way, Way::Move | Way::Erase) && !gone {
+                    outcome.stuck.push(request.from);
                 }
                 outcome.left.extend(request.undo);
             }
         }
     }
     if log.no_bin {
-        outcome.error = Some("Здесь нет корзины, поэтому ничего не удалено насовсем".into());
+        outcome.error = Some(tr("Здесь нет корзины, поэтому ничего не удалено насовсем", "There is no Recycle Bin here, so nothing was deleted permanently").into());
     } else if let Err(error) = result
         && !CANCELLED.contains(&error.code())
     {
@@ -295,11 +330,11 @@ unsafe fn perform(window: isize, work: Work, quiet: bool) -> Outcome {
 }
 
 /// Переименование в занятое имя затёрло бы чужой файл. Смена только регистра букв не мешает.
-fn occupied(request: &Request) -> Option<String> {
+fn occupied(request: &Request, freed: &HashSet<String>) -> Option<String> {
     let (folder, name) = request.to.as_ref()?;
     let target = folder.join(name);
     let rename = request.way == Way::Move && request.from.parent() == Some(folder);
-    (rename && lower(&target) != lower(&request.from) && exists(&target))
+    (rename && lower(&target) != lower(&request.from) && exists(&target) && !freed.contains(&lower(&target)))
         .then(|| name.to_string_lossy().into())
 }
 
@@ -314,10 +349,11 @@ unsafe fn add(
         let shell = |path: &Path| {
             SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(path.as_os_str()), None::<&IBindCtx>)
         };
-        if let (Way::New, Some((folder, name))) = (request.way, &request.to) {
+        if let (Way::New | Way::NewFile, Some((folder, name))) = (request.way, &request.to) {
+            let kind = if request.way == Way::New { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
             let name = HSTRING::from(name.as_os_str());
-            operation.NewItem(&shell(folder)?, FILE_ATTRIBUTE_DIRECTORY.0, &name, PCWSTR::null(), sink)?;
-            // Новая папка всегда одна, путь к ней узнаем из ответа.
+            operation.NewItem(&shell(folder)?, kind.0, &name, PCWSTR::null(), sink)?;
+            // Новое всегда одно, путь к нему узнаем из ответа.
             return Ok(PathBuf::new());
         }
         let item = shell(&request.from)?;
@@ -514,13 +550,13 @@ fn forget_in_bin(path: &Path) {
 
 fn explain(error: &windows_core::Error) -> String {
     match error.code().0 as u32 {
-        0x8007_0002 | 0x8007_0003 => "не найдено, возможно, уже удалено или перенесено".into(),
-        0x8007_0005 | 0x8027_0021 | 0x8027_0022 | 0x8027_003F => "нет доступа".into(),
-        0x8007_0020 | 0x8027_0027 | 0x8027_0028 => "файл занят другой программой".into(),
-        0x8027_0009 | 0x8027_000A => "папку нельзя поместить в неё саму".into(),
-        0x8007_0070 | 0x8027_0032 | 0x8027_0033 => "на диске не хватает места".into(),
+        0x8007_0002 | 0x8007_0003 => tr("не найдено, возможно, уже удалено или перенесено", "not found, it may have been deleted or moved already").into(),
+        0x8007_0005 | 0x8027_0021 | 0x8027_0022 | 0x8027_003F => tr("нет доступа", "access denied").into(),
+        0x8007_0020 | 0x8027_0027 | 0x8027_0028 => tr("файл занят другой программой", "the file is in use by another program").into(),
+        0x8027_0009 | 0x8027_000A => tr("папку нельзя поместить в неё саму", "a folder cannot be put inside itself").into(),
+        0x8007_0070 | 0x8027_0032 | 0x8027_0033 => tr("на диске не хватает места", "there is not enough space on the drive").into(),
         code => match error.message().trim() {
-            "" => format!("ошибка 0x{code:08X}"),
+            "" => say!("ошибка 0x{code:08X}", "error 0x{code:08X}"),
             text => text.to_owned(),
         },
     }
@@ -531,10 +567,10 @@ pub fn check_name(text: &str) -> Result<OsString, String> {
     // Точки и пробелы в конце Windows всё равно отбросит.
     let name = text.trim_start().trim_end_matches([' ', '.']);
     if name.is_empty() {
-        return Err("Имя не может быть пустым".into());
+        return Err(tr("Имя не может быть пустым", "The name cannot be empty").into());
     }
     if name.contains(|c: char| "\\/:*?\"<>|".contains(c) || c.is_control()) {
-        return Err("В имени нельзя использовать \\ / : * ? \" < > |".into());
+        return Err(tr("В имени нельзя использовать \\ / : * ? \" < > |", "A name cannot contain \\ / : * ? \" < > |").into());
     }
     Ok(OsStr::new(name).to_owned())
 }
@@ -660,6 +696,23 @@ pub mod tests {
         std::fs::write(a.join("пёс.txt"), "пёс").unwrap();
         let done = go(Work::Rename(a.join("кот.txt"), "пёс.txt".into()));
         assert_eq!(read(&a.join("пёс.txt")), "пёс", "{done:?}");
+    }
+
+    #[test]
+    fn renames_a_chain_and_back() {
+        let folder = Folder::new("ops-names");
+        for n in 1..4 {
+            folder.file(&format!("{n}.txt"), n);
+        }
+        let file = |n: usize| folder.0.join(format!("{n}.txt"));
+        let sizes = || (1..5).map(|n| std::fs::metadata(file(n)).map_or(0, |m| m.len())).collect::<Vec<_>>();
+        let list = [(3, 4), (2, 3), (1, 2)].map(|(from, to)| (file(from), format!("{to}.txt").into()));
+        let outcome = go(Work::Names(list.to_vec()));
+        assert_eq!((outcome.steps.len(), outcome.replaced, &outcome.error), (3, 0, &None));
+        assert_eq!(sizes(), [0, 1, 2, 3]);
+        let back = undo(&outcome);
+        assert_eq!((back.left.len(), back.replaced, &back.error), (0, 0, &None));
+        assert_eq!(sizes(), [1, 2, 3, 0]);
     }
 
     #[test]

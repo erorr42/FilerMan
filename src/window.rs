@@ -36,6 +36,7 @@ use winit::window::{Icon, Window, WindowId};
 
 use crate::beat::Beat;
 use crate::drag;
+use crate::lang::tr;
 use crate::ops::Busy;
 use crate::raster::{Area, Canvas};
 use crate::shell;
@@ -440,7 +441,7 @@ fn may_end(hwnd: HWND) -> bool {
     });
     let wait = wait.unwrap_or(false);
     if wait {
-        let reason: Vec<u16> = "Работаю с файлами…".encode_utf16().chain([0]).collect();
+        let reason: Vec<u16> = tr("Работаю с файлами…", "Working with files…").encode_utf16().chain([0]).collect();
         // SAFETY: окно принадлежит этому потоку, строка завершена нулём.
         unsafe { ShutdownBlockReasonCreate(hwnd, reason.as_ptr()) };
     }

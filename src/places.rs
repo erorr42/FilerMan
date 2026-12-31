@@ -14,6 +14,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::core::GUID;
 
+use crate::lang::{Text, say, tr};
+
 const REMOVABLE: u32 = 2;
 const REMOTE: u32 = 4;
 const CD: u32 = 5;
@@ -27,18 +29,18 @@ pub struct Drive {
 }
 
 pub struct Place {
-    pub title: &'static str,
+    pub title: Text,
     pub path: PathBuf,
 }
 
 pub fn places() -> Vec<Place> {
-    let all: [(&str, GUID); 6] = [
-        ("Рабочий стол", FOLDERID_Desktop),
-        ("Загрузки", FOLDERID_Downloads),
-        ("Документы", FOLDERID_Documents),
-        ("Картинки", FOLDERID_Pictures),
-        ("Музыка", FOLDERID_Music),
-        ("Видео", FOLDERID_Videos),
+    let all: [(Text, GUID); 6] = [
+        (Text("Рабочий стол", "Desktop"), FOLDERID_Desktop),
+        (Text("Загрузки", "Downloads"), FOLDERID_Downloads),
+        (Text("Документы", "Documents"), FOLDERID_Documents),
+        (Text("Картинки", "Pictures"), FOLDERID_Pictures),
+        (Text("Музыка", "Music"), FOLDERID_Music),
+        (Text("Видео", "Videos"), FOLDERID_Videos),
     ];
     all.into_iter()
         .filter_map(|(title, id)| Some(Place { title, path: known_folder(&id)? }))
@@ -123,7 +125,7 @@ fn roots(known: &[Drive]) -> Vec<Drive> {
             let letter = char::from(b'A' + i);
             let root = PathBuf::from(format!("{letter}:\\"));
             known.iter().find(|d| d.root == root).cloned().unwrap_or_else(|| Drive {
-                title: format!("Диск {letter}"),
+                title: say!("Диск {letter}", "Drive {letter}"),
                 root,
                 space: None,
             })
@@ -158,10 +160,10 @@ fn about(root: &Path) -> Drive {
         format!("{label} ({letter}:)")
     } else {
         let kind = match kind {
-            REMOVABLE => "Съёмный диск",
-            REMOTE => "Сетевой диск",
-            CD => "Дисковод",
-            _ => "Диск",
+            REMOVABLE => tr("Съёмный диск", "Removable drive"),
+            REMOTE => tr("Сетевой диск", "Network drive"),
+            CD => tr("Дисковод", "Disc drive"),
+            _ => tr("Диск", "Drive"),
         };
         format!("{kind} {letter}")
     };
@@ -187,6 +189,6 @@ mod tests {
         let (free, total) = drive.space.unwrap();
         assert!(free > 0 && free < total && !drive.title.is_empty());
         let places = places();
-        assert!(places.iter().any(|p| p.title == "Документы" && p.path.is_absolute()));
+        assert!(places.iter().any(|p| p.title.0 == "Документы" && p.path.is_absolute()));
     }
 }

@@ -4,7 +4,9 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crate::archive;
 use crate::folder::{Entry, Listing, SortBy, View, long};
+use crate::lang::{say, tr};
 use crate::prefs::PanePrefs;
 use crate::search::Renew;
 
@@ -13,7 +15,15 @@ struct Visit {
     path: PathBuf,
     selected: Option<OsString>,
     /// Был открыт поиск: где и что искали.
-    search: Option<(PathBuf, String)>,
+    search: Option<Hunt>,
+}
+
+/// Где и что искали.
+#[derive(Clone)]
+struct Hunt {
+    root: PathBuf,
+    text: String,
+    inside: bool,
 }
 
 pub struct Tab {
@@ -23,6 +33,10 @@ pub struct Tab {
     pub filter: String,
     /// Поиск идёт на всём диске: здесь его корень. `path` остаётся папкой, из которой искали.
     pub disk: Option<PathBuf>,
+    /// Поиск идёт не по именам, а внутри файлов. Тогда `disk` — папка, в которой ищем.
+    pub inside: bool,
+    /// Открыто содержимое архива: здесь ничего нельзя менять.
+    pub zip: bool,
     /// Пора начать поиск заново.
     pub seek: Option<Renew>,
     /// По каким именам искали в прошлый раз.
@@ -56,6 +70,8 @@ impl Tab {
             listing: Listing::default(),
             filter: String::new(),
             disk: None,
+            inside: false,
+            zip: false,
             seek: None,
             index: 0,
             cursor: None,
@@ -74,8 +90,8 @@ impl Tab {
 
     pub fn title(&self) -> String {
         match (&self.disk, self.filter.trim()) {
-            (Some(_), "") => "Поиск".into(),
-            (Some(_), filter) => format!("Поиск: {filter}"),
+            (Some(_), "") => tr("Поиск", "Search").into(),
+            (Some(_), filter) => say!("Поиск: {filter}", "Search: {filter}"),
             _ => name_of(&self.path),
         }
     }
@@ -91,7 +107,8 @@ impl Tab {
     }
 
     /// Меняет папку на поиск по диску или обратно. Старый список больше не годится.
-    fn switch(&mut self, disk: Option<PathBuf>) {
+    fn switch(&mut self, disk: Option<PathBuf>, inside: bool) {
+        self.inside = inside;
         self.asleep = disk.is_none();
         self.seek = disk.is_some().then_some(Renew::IfOld);
         self.disk = disk;
@@ -106,7 +123,7 @@ impl Tab {
         Visit {
             path: self.path.clone(),
             selected: self.selected_name(),
-            search: self.disk.clone().map(|disk| (disk, self.filter.clone())),
+            search: self.disk.clone().map(|root| Hunt { root, text: self.filter.clone(), inside: self.inside }),
         }
     }
 
@@ -134,7 +151,9 @@ impl Tab {
 
     fn arrange_keeping(&mut self, view: View, selected: Option<OsString>) {
         let keep = self.want.clone().or(selected);
-        self.listing.arrange(view, &self.filter);
+        // Имена найденных внутри файлов с набранным никак не связаны.
+        let filter = if self.inside { "" } else { self.filter.as_str() };
+        self.listing.arrange(view, filter);
         self.cursor = keep.and_then(|name| self.entry_row(&name));
         if self.cursor.is_some() && self.want.take().is_some() {
             self.reveal = true;
@@ -328,6 +347,7 @@ impl Pane {
         let view = self.view;
         let tab = self.tab_mut();
         tab.asleep = false;
+        tab.zip = tab.disk.is_none() && archive::split(&tab.path).is_some();
         if tab.disk.is_some() {
             // Имена диска хранит окно, оно и начнёт поиск.
             tab.seek = tab.seek.or(Some(Renew::No));
@@ -387,7 +407,7 @@ impl Pane {
             tab.forward.clear();
         }
         if tab.disk.is_some() {
-            tab.switch(None);
+            tab.switch(None, false);
         }
         tab.want = select;
         tab.filter.clear();
@@ -413,11 +433,11 @@ impl Pane {
         let left = tab.visit();
         if back { &mut tab.forward } else { &mut tab.back }.push(left);
         tab.path = visit.path;
-        let (disk, filter) = visit.search.unzip();
-        if disk.is_some() || tab.disk.is_some() {
-            tab.switch(disk);
+        if visit.search.is_some() || tab.disk.is_some() {
+            let inside = visit.search.as_ref().is_some_and(|hunt| hunt.inside);
+            tab.switch(visit.search.as_ref().map(|hunt| hunt.root.clone()), inside);
         }
-        tab.filter = filter.unwrap_or_default();
+        tab.filter = visit.search.map(|hunt| hunt.text).unwrap_or_default();
         tab.want = visit.selected;
         self.load(ctx, false);
     }
@@ -440,17 +460,17 @@ impl Pane {
     /// Показывает папку целиком; поиск по диску закрывается.
     pub fn clear_filter(&mut self) {
         if self.tab().disk.is_some() {
-            self.search_on(None);
+            self.search_on(None, false);
             self.tab_mut().filter.clear();
         } else {
             self.set_filter("");
         }
     }
 
-    /// Ищет то же самое на всём диске или, без `disk`, снова в папке.
-    pub fn search_on(&mut self, disk: Option<PathBuf>) {
+    /// Ищет то же самое на всём диске или, без `disk`, снова в папке. `inside` — внутри файлов.
+    pub fn search_on(&mut self, disk: Option<PathBuf>, inside: bool) {
         let tab = self.tab_mut();
-        if tab.disk == disk {
+        if tab.disk == disk && tab.inside == inside {
             return;
         }
         if disk.is_some() {
@@ -461,14 +481,14 @@ impl Pane {
         } else {
             tab.back.pop_if(|visit| visit.path == tab.path && visit.search.is_none());
         }
-        tab.switch(disk);
+        tab.switch(disk, inside);
     }
 
     pub fn sort_by(&mut self, sort: SortBy) {
         // Большие и новые обычно интереснее, поэтому они сразу сверху.
         self.view.descending = match self.view.sort == sort {
             true => !self.view.descending,
-            false => sort != SortBy::Name,
+            false => !matches!(sort, SortBy::Name | SortBy::Kind),
         };
         self.view.sort = sort;
         self.arrange_all();

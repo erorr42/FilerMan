@@ -19,6 +19,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetLongPathNameW,
 };
 
+use crate::archive::{self, Zip};
+use crate::inside;
+use crate::lang::tr;
 use crate::search::{self, Index};
 
 /// Сколько окно ждёт папку, прежде чем показать пустой список: обычная папка успевает
@@ -101,6 +104,8 @@ impl Entry {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SortBy {
     Name,
+    /// По расширению.
+    Kind,
     Size,
     Modified,
 }
@@ -120,6 +125,8 @@ pub enum Update {
     Entries(Vec<Entry>),
     /// Нашлось больше, чем показывается.
     Capped,
+    /// Сколько файлов уже проверил поиск по содержимому.
+    Looked(usize),
     Done,
     Failed(String),
 }
@@ -145,6 +152,7 @@ pub struct Listing {
     pub shown: Vec<u32>,
     pub error: Option<String>,
     pub capped: bool,
+    pub looked: usize,
     /// Время изменения самой папки перед чтением: по нему видно, что пора обновиться.
     pub stamp: Option<u64>,
     reading: Option<Reading>,
@@ -186,10 +194,27 @@ impl Listing {
         });
     }
 
+    /// Ищет текст внутри файлов этой папки и всех вложенных.
+    pub fn look_inside(&mut self, ctx: &egui::Context, root: &Path, text: &str, hidden: bool, keep: bool) {
+        if !keep {
+            self.entries.clear();
+            self.shown.clear();
+        }
+        let (ctx, root, text) = (ctx.clone(), root.to_owned(), text.to_owned());
+        self.begin(keep, move |out, stop| {
+            inside::run(&root, &text, hidden, stop, &|update| {
+                let sent = out.send(update).is_ok();
+                ctx.request_repaint();
+                sent
+            });
+        });
+    }
+
     fn begin(&mut self, keep: bool, work: impl FnOnce(&Sender<Update>, &AtomicBool) + Send + 'static) {
         self.refreshing = keep;
         self.error = None;
         self.capped = false;
+        self.looked = 0;
         self.stamp = None;
         let (out, updates) = channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -222,6 +247,7 @@ impl Listing {
                 }
                 Ok(Update::Stamp(stamp)) => self.stamp = stamp,
                 Ok(Update::Capped) => self.capped = true,
+                Ok(Update::Looked(count)) => self.looked = count,
                 Ok(Update::Done) => finished = true,
                 Ok(Update::Failed(error)) => {
                     self.entries.clear();
@@ -258,6 +284,7 @@ impl Listing {
             let by_name = || a.key.cmp(&b.key).then_with(|| a.name.cmp(&b.name));
             let order = match view.sort {
                 SortBy::Name => by_name(),
+                SortBy::Kind => a.extension().cmp(b.extension()).then_with(by_name),
                 // Пока размеры папок не посчитаны, они остаются по именам.
                 SortBy::Size if a.is_dir && b.is_dir && a.size == b.size => return by_name(),
                 SortBy::Size => a.size.cmp(&b.size).then_with(by_name),
@@ -270,6 +297,13 @@ impl Listing {
 }
 
 fn read(ctx: &egui::Context, path: &Path, out: &Sender<Update>, stop: &AtomicBool) {
+    if let Some((zip, inner)) = archive::split(path) {
+        match Zip::open(&zip).and_then(|zip| zip.list(&inner)) {
+            Ok(entries) => _ = out.send(Update::Entries(entries)).and_then(|()| out.send(Update::Done)),
+            Err(error) => _ = out.send(Update::Failed(error)),
+        }
+        return;
+    }
     // Большая папка показывается частями: первая сразу, следующие реже, чтобы не мешать.
     let mut pause = Duration::from_millis(15);
     let mut sent = Instant::now();
@@ -306,10 +340,10 @@ fn read(ctx: &egui::Context, path: &Path, out: &Sender<Update>, stop: &AtomicBoo
 
 pub fn describe(error: &std::io::Error) -> String {
     match error.raw_os_error() {
-        Some(2 | 3 | 267) => "Папка не найдена".into(),
-        Some(5) => "Нет доступа к этой папке".into(),
-        Some(21) => "Диск не готов: вставьте его или подключите заново".into(),
-        Some(53 | 64 | 67 | 1231) => "Сетевая папка недоступна".into(),
+        Some(2 | 3 | 267) => tr("Папка не найдена", "Folder not found").into(),
+        Some(5) => tr("Нет доступа к этой папке", "No access to this folder").into(),
+        Some(21) => tr("Диск не готов: вставьте его или подключите заново", "The drive is not ready: insert it or connect it again").into(),
+        Some(53 | 64 | 67 | 1231) => tr("Сетевая папка недоступна", "The network folder is unavailable").into(),
         _ => error.to_string(),
     }
 }
@@ -375,7 +409,9 @@ impl Watcher {
 }
 
 fn stamp(path: &Path) -> Option<u64> {
-    std::fs::metadata(path).ok().map(|m| m.last_write_time())
+    // Внутри архива всё меняется только вместе с ним.
+    let zip = archive::split(path).map(|(zip, _)| zip);
+    std::fs::metadata(zip.as_deref().unwrap_or(path)).ok().map(|m| m.last_write_time())
 }
 
 /// Полные имена вместо коротких вроде `RUNNER~1`: Windows отвечает полными, и пути должны совпадать.

@@ -1,16 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod archive;
 mod beat;
+mod compare;
 mod crash;
+mod dialog;
 mod drag;
+mod explorer;
 mod folder;
 mod format;
 mod gif;
 mod icons;
+mod inside;
+mod lang;
+mod locks;
+mod map;
 mod menu;
+mod names;
 mod ops;
+mod pack;
 mod pane;
+mod pdf;
 mod places;
 mod player;
 mod prefs;
@@ -20,9 +31,12 @@ mod search;
 mod shell;
 mod shortcut;
 mod sizes;
+mod sum;
 #[cfg(test)]
 mod tests;
 mod thumbs;
+mod twins;
+mod update;
 mod version;
 mod watch;
 mod wheel;
@@ -37,13 +51,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
 };
 
+/// Откуда узнавать о новых версиях.
+const REPO: &str = "erorr42/FilerMan";
+
 fn main() -> ExitCode {
     let log = prefs::path().map(|file| file.with_file_name("crash.log"));
     crash::watch("FilerMan", log, || {});
     match work() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            crash::tell(&format!("Не удалось открыть окно: {error}"));
+            crash::tell(&lang::say!("Не удалось открыть окно: {error}", "Could not open the window: {error}"));
             ExitCode::FAILURE
         }
     }
@@ -53,8 +70,15 @@ fn work() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = egui::Context::default();
     let file = prefs::path();
     let saved = file.as_deref().map(prefs::load_own).unwrap_or_default();
+    lang::set_english(saved.english);
     // Папки начинают читаться раньше окна, чтобы список был готов к первому кадру.
-    let app = app::App::new(&ctx, &saved);
+    let mut app = app::App::new(&ctx, &saved);
+    if let Some(asked) = std::env::args_os().nth(1) {
+        app.open_asked(&asked.to_string_lossy());
+    }
+    // Проводник запускает программу прямо в папке, и ту было бы не удалить, пока окно открыто.
+    let _ = std::env::set_current_dir(std::env::var_os("WINDIR").unwrap_or("C:\\".into()));
+    std::thread::spawn(explorer::renew);
     let hwnd = app.window.clone();
     let busy = app.busy.clone();
     use_windows_font(&ctx);
@@ -88,6 +112,10 @@ fn work() -> Result<(), Box<dyn std::error::Error>> {
     save(closed.size);
     // Окна из меню Windows связаны с окном программы, поэтому оно исчезает последним.
     menu::wait_for_windows();
+    // Открытый просмотр закрывается вместе с окном.
+    app.borrow_mut().preview = None;
+    preview::finish();
+    archive::clean();
     drop(closed);
     Ok(())
 }

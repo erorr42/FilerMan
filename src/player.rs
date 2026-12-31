@@ -39,8 +39,16 @@ use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 use windows::core::{BSTR, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, Result, w};
 use windows_core::implement;
 
-const NO_CODEC: &str = "Не получается воспроизвести: файл повреждён, или в Windows нет нужного кодека";
-const NO_MEDIA: &str = "В этой Windows нет средств для видео и музыки. Их добавляет Media Feature Pack";
+use crate::lang::Text;
+
+const NO_CODEC: Text = Text(
+    "Не получается воспроизвести: файл повреждён, или в Windows нет нужного кодека",
+    "Cannot play this: the file is damaged, or Windows does not have the codec",
+);
+const NO_MEDIA: Text = Text(
+    "В этой Windows нет средств для видео и музыки. Их добавляет Media Feature Pack",
+    "This Windows has no support for video and music. The Media Feature Pack adds it",
+);
 /// Меньше этого маленькое видео растягивается, больше — было бы мутно.
 const STRETCH: f64 = 2.0;
 
@@ -50,7 +58,7 @@ pub struct State {
     load: u64,
     /// Известны длина и размер кадра.
     pub ready: bool,
-    pub failed: Option<&'static str>,
+    pub failed: Option<Text>,
     pub playing: bool,
     pub ended: bool,
     pub time: f64,
@@ -169,7 +177,7 @@ struct Library {
     stream: unsafe extern "system" fn(*mut c_void, *mut Option<IMFByteStream>) -> HRESULT,
 }
 
-fn function(library: PCWSTR, name: &CStr) -> Option<unsafe extern "system" fn() -> isize> {
+pub fn function(library: PCWSTR, name: &CStr) -> Option<unsafe extern "system" fn() -> isize> {
     // SAFETY: имена завершены нулём, библиотека ищется только в папке Windows.
     unsafe {
         let library = LoadLibraryExW(library, None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
@@ -212,7 +220,7 @@ struct Gpu {
     target: Option<([u32; 2], ID3D11Texture2D, ID3D11Texture2D)>,
 }
 
-type CreateDevice = unsafe extern "system" fn(
+pub type CreateDevice = unsafe extern "system" fn(
     *mut c_void,
     D3D_DRIVER_TYPE,
     HMODULE,
@@ -534,7 +542,7 @@ unsafe fn work(ctx: &egui::Context, inbox: &Receiver<Order>, events: Sender<Orde
     }
 }
 
-fn fail(ctx: &egui::Context, shared: &Shared, load: u64, why: &'static str) {
+fn fail(ctx: &egui::Context, shared: &Shared, load: u64, why: Text) {
     let mut state = shared.state.lock().unwrap();
     if state.load == load {
         state.failed = Some(why);
