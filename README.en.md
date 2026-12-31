@@ -15,6 +15,7 @@ is a single file and needs no installation.
 - **Thumbnails:** Ctrl+2 shows the folder as tiles with pictures and video frames, Ctrl+1 brings the list back. Each pane has its own view.
 - **Favorites:** the folders you need are always on the left. Add them with a right-click.
 - **ZIP archives:** open like ordinary folders; you can preview and copy the files inside. Right-click to compress the selection into a new archive or to extract a whole one.
+- **Disk map:** Ctrl+M shows a folder or a whole drive as rectangles: the more space something takes, the bigger its rectangle. You see at once what has eaten the space.
 - **Who holds the file:** if a file cannot be deleted, FilerMan names the program that has it open and can ask that program to close.
 - **Comparing folders:** Ctrl+D shows what is missing or newer in the folders of the two panes and copies the difference. It never deletes anything.
 - **Identical files:** finds copies by content, not by name. Extra ones go to the Recycle Bin, and one file always stays.
@@ -39,6 +40,8 @@ language is taken from Windows at first start, and a button in the bottom right 
 ![Searching the whole drive](docs/search.png)
 
 ![Picture preview](docs/preview.png)
+
+![Disk map](docs/map.png)
 
 ![Comparing folders](docs/compare.png)
 
@@ -67,6 +70,7 @@ The files and drives in the pictures are made up, and the pictures show the Russ
 | Delete, Shift+Delete | to the Recycle Bin, delete permanently |
 | Ctrl+Z | undo |
 | Ctrl+D | compare the folders in the panes |
+| Ctrl+M | map: what takes space |
 | Ctrl+1, Ctrl+2 | list, thumbnails |
 | Alt+Enter, Shift+F10 | properties, Windows menu |
 | Ctrl+L | type a path |
@@ -101,6 +105,7 @@ tested on 64-bit Windows 10 22H2; it has not been run on other systems yet.
 - Replacing a file with another of the same name cannot be undone; the program tells you about it.
 - “5 GB or more” as a folder size means that Windows did not let the program read some of the contents. Folder sizes are not counted on network drives.
 - Folders can be opened here from Explorer: turn on “Open in FilerMan” in the settings. In Windows 11 the item is under “Show more options”. The program itself can also be started with a path: `FilerMan.exe "D:\Photos"`.
+- The map shows space taken on the drive itself: files that are only in the cloud are not included. Some Windows folders are visible only to an administrator, and that space is marked separately.
 - When comparing, files with the same size and date are considered identical. If the dates differ but the size is the same, the contents are compared.
 - Identical files are not looked for in the folders of Windows and programs: the copies there are needed where they are. Hidden files count if they are shown (Ctrl+H).
 - Existing archives are never changed, only new ones are created. Files with a password or a rare kind of compression cannot be extracted: use “Open in another program” in the menu for them. Other archives such as RAR and 7z only open in their own program.

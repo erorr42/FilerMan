@@ -1481,7 +1481,7 @@ fn picture() {
     };
     let drives = [drive("C", 212, 476), drive("P", 640, 931)];
     let (dark, light) = (egui::Theme::Dark, egui::Theme::Light);
-    for (theme, name, open) in [(dark, "dark", false), (light, "light", false), (dark, "preview", true), (dark, "search", false), (dark, "tiles", false), (light, "erase", false), (dark, "compare", false)] {
+    for (theme, name, open) in [(dark, "dark", false), (light, "light", false), (dark, "preview", true), (dark, "search", false), (dark, "tiles", false), (light, "erase", false), (dark, "compare", false), (dark, "map", false)] {
         let copy = out.join("Копия отпуска");
         let mut h = Harness::fresh(&left, if name == "compare" { &copy } else { &right });
         crate::use_windows_font(&h.ctx);
@@ -1510,6 +1510,10 @@ fn picture() {
             if i == 52 && name == "tiles" {
                 let (key, modifiers) = (Key::Num2, Modifiers::CTRL);
                 events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+            }
+            if i == 52 && name == "map" {
+                // Отдельная папка: в остальных файлы слишком мелкие, чтобы показывать на карте.
+                h.app.tool = Some(crate::app::Tool::Map(crate::map::Map::start(&h.ctx, out.join("Диск"))));
             }
             if i == 52 && name == "compare" {
                 let (key, modifiers) = (Key::D, Modifiers::CTRL);
